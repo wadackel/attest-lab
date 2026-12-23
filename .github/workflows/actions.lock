@@ -5,6 +5,7 @@ version: 'v0.0.3'
 workflows:
     '.github/workflows/ci.yaml':
         - 'actions/checkout@v6.0.2'
+    '.github/workflows/claims.yaml': []
     '.github/workflows/pr-title.yaml':
         - 'actions/checkout@v6.0.2'
         - 'actions/setup-go@v7.1.0'
