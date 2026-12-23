@@ -1,5 +1,5 @@
-# Decides the version and keeps the release pull request. Merging it makes the
-# tag and a draft release, which publish.yaml turns into the release.
+# Keeps the release pull request. Merging it makes a draft release and its tag,
+# which publish.yaml turns into the release. See internal/release.
 name: Release PR
 on:
   push:
@@ -13,16 +13,28 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: write
-      issues: write
       pull-requests: write
     outputs:
-      tag: ${{ steps.rp.outputs.tag_name }}
+      tag: ${{ steps.release.outputs.tag }}
     steps:
-      - uses: googleapis/release-please-action@v5.0.4
-        id: rp
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          go run ./internal/release
   start:
-    if: needs.release-pr.outputs.tag
     needs: release-pr
+    if: needs.release-pr.outputs.tag
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -33,7 +45,6 @@ jobs:
       GH_REPO: ${{ github.repository }}
       TAG: ${{ needs.release-pr.outputs.tag }}
     steps:
-      # The tag comes from a job that runs third-party code with a write token.
       - name: Refuse a tag that is not on the default branch
         run: |
           status=$(gh api "repos/$GH_REPO/compare/$GITHUB_REF_NAME...$TAG" -q .status)

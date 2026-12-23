@@ -35,7 +35,12 @@ jobs:
             gh attestation verify "$f" --repo "$GH_REPO" --signer-workflow "$GH_REPO/.github/workflows/build.yaml" \
               --source-ref "$GITHUB_REF" --source-digest "$GITHUB_SHA" --deny-self-hosted-runners
           done
-      - name: Upload to the draft
-        run: gh release upload "$TAG" dist/* --clobber
+      # A push while a release is a draft starts this again.
       - name: Publish
-        run: gh release edit "$TAG" --draft=false --latest
+        run: |
+          if [ "$(gh release view "$TAG" --json isDraft -q .isDraft)" = false ]; then
+            echo "$TAG is published"
+            exit 0
+          fi
+          gh release upload "$TAG" dist/* --clobber
+          gh release edit "$TAG" --draft=false --latest
