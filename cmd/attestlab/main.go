@@ -12,3 +12,4 @@ func main() {
 }
 // feat: say the version
 // fix: print a newline
+// ci: simplify the workflows
