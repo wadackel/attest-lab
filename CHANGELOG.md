@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.3.0
+
+### Features
+
+- release without npm packages of others (#14)
+
 ## [0.2.1](https://github.com/wadackel/attest-lab/compare/v0.2.0...v0.2.1) (2026-12-23)
 
 
