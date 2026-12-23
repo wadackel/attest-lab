@@ -1,0 +1,265 @@
+package engine
+
+import (
+	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"path/filepath"
+	"slices"
+
+	"github.com/golyze/golyze/internal/check"
+	"github.com/golyze/golyze/internal/config"
+	"github.com/golyze/golyze/internal/linters"
+	"github.com/golyze/golyze/internal/report"
+	"github.com/golyze/golyze/internal/suppress"
+)
+
+// The rule IDs of errors in the linted code. They are no checks, so
+// golyze.yaml cannot set them and no comment suppresses them.
+const (
+	syntaxRule    = "golyze/syntax"
+	typecheckRule = "golyze/typecheck"
+)
+
+// suppressions holds the //golyze:ignore comments that the findings of one
+// linted package can fall under.
+type suppressions struct {
+	*scope
+	config *config.Config // of the package
+	read   func(string) ([]byte, error)
+	unit   *check.Unit
+	fset   *token.FileSet
+	files  map[string]*suppressedFile // by path as in Package.Sources
+	// elsewhere: a comment in a file of another package covered a finding of
+	// this one.
+	elsewhere bool
+
+	honorForeign bool
+}
+
+type suppressedFile struct {
+	comments  []*comment
+	foreign   []foreignComment
+	generated bool
+	own       bool // a file of the package
+}
+
+type comment struct {
+	*suppress.Comment
+	used []bool // by index in Rules
+}
+
+// ruleUse is one rule ID of a valid comment, as a package that holds the
+// file, or reports into it, found it.
+type ruleUse struct {
+	Pos  token.Position
+	Rule string
+	// Unused: golyze/unused-suppression is on, the rule ran on the file, and
+	// the comment covered none of its findings.
+	Unused bool
+	Place  report.Place
+	// File: the comment is for the whole file. Reason is that of the comment.
+	File   bool
+	Reason string
+}
+
+// readSuppressions reads the comments of a package's files.
+func (sc *scope) readSuppressions(o Options, u *check.Unit, fset *token.FileSet) *suppressions {
+	s := &suppressions{scope: sc, config: sc.files[u.Pkg], read: readOverlaid(o.Overlay), unit: u, fset: fset, files: map[string]*suppressedFile{}, honorForeign: o.HonorForeign}
+	for _, f := range u.Files {
+		name := s.source(f.Package).Filename
+		if !slices.Contains(u.Pkg.Sources, name) {
+			continue // written by cgo
+		}
+		comments := suppress.Parse(fset, f)
+		if fset.PositionFor(f.Package, false).Filename != name {
+			// cgo's output has other lines than the file it was made from, and
+			// counts as generated.
+			s.files[name] = &suppressedFile{}
+			if len(comments) > 0 || len(suppress.ForeignComments(f, ForeignGosecTags(s.config, name)...)) > 0 {
+				s.files[name] = s.parse(name)
+			}
+			s.files[name].own = true
+			continue
+		}
+		file := &suppressedFile{comments: s.check(comments), foreign: s.foreignComments(name, fset, f), own: true}
+		file.generated = len(comments) > 0 && ast.IsGenerated(f)
+		s.files[name] = file
+	}
+	return s
+}
+
+// parse reads the comments of a file that the package does not hold parsed
+// as it is written.
+func (s *suppressions) parse(name string) *suppressedFile {
+	src, err := s.read(name)
+	if err != nil {
+		return &suppressedFile{}
+	}
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, name, src, parser.ParseComments|parser.SkipObjectResolution)
+	if err != nil {
+		return &suppressedFile{}
+	}
+	return &suppressedFile{comments: s.check(suppress.Parse(fset, f)), foreign: s.foreignComments(name, fset, f), generated: ast.IsGenerated(f)}
+}
+
+// check adds what is wrong with the rule IDs to the comments' problems.
+func (s *suppressions) check(comments []*suppress.Comment) []*comment {
+	out := make([]*comment, 0, len(comments))
+	for _, c := range comments {
+		for _, r := range c.Rules {
+			// A nil check may be a Go rule this golyze was not built with.
+			chk, err := s.find(s.config, r.ID)
+			switch {
+			case r.ID == linters.ForeignSuppression:
+			case r.ID == syntaxRule || r.ID == typecheckRule || chk != nil && chk.Linter.Name == report.OwnLinter:
+				c.Problems = append(c.Problems, r.ID+" cannot be suppressed")
+			case err != nil:
+				c.Problems = append(c.Problems, err.Error())
+			}
+		}
+		out = append(out, &comment{Comment: c, used: make([]bool, len(c.Rules))})
+	}
+	return out
+}
+
+// source is where a position stands in the file as written: in the file cgo
+// read rather than in its output.
+func (s *suppressions) source(p token.Pos) token.Position {
+	pos, sources := s.fset.PositionFor(p, false), s.unit.Pkg.Sources
+	if !s.unit.Pkg.Compiled || slices.Contains(sources, pos.Filename) {
+		return pos
+	}
+	pos = s.fset.PositionFor(p, true)
+	// cgo names the file by its path without symbolic links. The files it
+	// reads are all in the package's directory.
+	base := filepath.Base(pos.Filename)
+	if i := slices.IndexFunc(sources, func(src string) bool { return filepath.Base(src) == base }); i >= 0 {
+		pos.Filename = sources[i]
+	}
+	return pos
+}
+
+// covers reports whether a comment covers a finding, and records its rule ID
+// as used in every comment that does.
+func (s *suppressions) covers(is report.Issue) bool {
+	name := is.Source.Filename
+	if name == "" {
+		return false
+	}
+	f := s.files[name]
+	if f == nil {
+		f = s.parse(name)
+		s.files[name] = f
+	}
+	covered := false
+	for _, c := range f.comments {
+		if len(c.Problems) > 0 || !c.Covers(is.Source.Line) {
+			continue
+		}
+		for i, r := range c.Rules {
+			if r.ID == is.Rule {
+				c.used[i], covered = true, true
+			}
+		}
+	}
+	s.elsewhere = s.elsewhere || covered && !f.own
+	return covered
+}
+
+// findings are the mistakes in the package's comments and the missing
+// reasons. The tree of a package with syntax errors is incomplete, so its
+// comments wait until those are fixed.
+func (s *suppressions) findings() []report.Issue {
+	if len(s.unit.ParseErrors) > 0 {
+		return nil
+	}
+	var out []report.Issue
+	for name, f := range s.files {
+		if len(f.comments) == 0 {
+			continue
+		}
+		entry, _ := s.config.RuleFor(linters.SuppressionReason, name)
+		reason := entry.Level
+		// Checks has read the same option without an error.
+		pattern, _ := linters.ReasonPattern(entry.Options)
+		for _, c := range f.comments {
+			for _, p := range c.Problems {
+				out = append(out, ownIssue(linters.InvalidSuppression, config.Error, c.Pos, p+"; this comment suppresses nothing"))
+			}
+			if len(c.Problems) > 0 || reason == config.Off {
+				continue
+			}
+			if c.Reason == "" {
+				out = append(out, ownIssue(linters.SuppressionReason, reason, c.Pos, "this comment gives no reason; write why after the rule IDs"))
+			} else if pattern != nil && !pattern.MatchString(c.Reason) {
+				out = append(out, ownIssue(linters.SuppressionReason, reason, c.Pos, fmt.Sprintf("the reason %q does not match the pattern %q", c.Reason, pattern)))
+			}
+		}
+	}
+	return out
+}
+
+func ownIssue(rule string, level config.Level, pos token.Position, text string) report.Issue {
+	return report.Issue{Rule: rule, Linter: report.OwnLinter, Level: level.String(), Text: text, Pos: pos}
+}
+
+// uses lists the rule IDs of the valid comments, after the package's findings
+// went through covers. A file that golyze reports nothing of has only those that
+// hid a finding all the same, which a //line directive put into another file.
+func (s *suppressions) uses(decls *declFinder) []ruleUse {
+	u := s.unit
+	skipped := untyped(u)
+	broken := map[string]bool{}
+	for _, err := range u.ParseErrors {
+		broken[errPos(err).Filename] = true // its tree lacks code, and so declarations
+	}
+	var out []ruleUse
+	for name, f := range s.files {
+		if len(f.comments) == 0 || broken[name] {
+			continue
+		}
+		listed := f.own && !f.generated && !s.config.Ignored(name)
+		judged := listed && !skipped && s.config.LevelFor(linters.UnusedSuppression, name) != config.Off
+		for _, c := range f.comments {
+			if len(c.Problems) > 0 {
+				continue
+			}
+			for i, r := range c.Rules {
+				chk, _ := s.find(s.config, r.ID)
+				unused := judged && !c.used[i] && s.config.LevelFor(r.ID, name) != config.Off && !s.retired[u.Pkg][chk]
+				if listed || c.used[i] {
+					use := ruleUse{Pos: r.Pos, Rule: r.ID, Unused: unused, File: c.WholeFile, Reason: c.Reason}
+					use.Place = decls.at(r.Pos)
+					out = append(out, use)
+				}
+			}
+		}
+	}
+	return out
+}
+
+// unusedSuppressions reports the rule IDs that every package of the run
+// that holds their file found unused.
+func unusedSuppressions(l *config.Lookup, uses []ruleUse) []report.Issue {
+	needed := map[token.Position]bool{}
+	for _, u := range uses {
+		if !u.Unused {
+			needed[u.Pos] = true
+		}
+	}
+	var out []report.Issue
+	for _, u := range uses {
+		if !needed[u.Pos] {
+			// A package of the run holds the file, so its configuration was
+			// read without an error.
+			c, _ := l.In(filepath.Dir(u.Pos.Filename))
+			is := ownIssue(linters.UnusedSuppression, c.LevelFor(linters.UnusedSuppression, u.Pos.Filename), u.Pos, u.Rule+" suppresses nothing here; remove it")
+			is.Place = u.Place
+			out = append(out, is)
+		}
+	}
+	return out
+}

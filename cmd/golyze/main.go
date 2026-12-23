@@ -1,12 +1,12 @@
-// Command golyze stands in for golyze: it prints its version.
+// Command golyze is a fast Go linter built for AI coding agents.
 package main
 
 import (
-	"fmt"
-	"runtime/debug"
+	"os"
+
+	"github.com/golyze/golyze/golyzemain"
 )
 
 func main() {
-	info, _ := debug.ReadBuildInfo()
-	fmt.Println("golyze", info.Main.Version)
+	os.Exit(golyzemain.Main(os.Args[1:], os.Stdout, os.Stderr, nil))
 }

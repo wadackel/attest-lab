@@ -1,0 +1,197 @@
+package cli
+
+import (
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"slices"
+	"syscall"
+
+	"github.com/golyze/golyze/internal/cache"
+	"github.com/golyze/golyze/internal/config"
+	"github.com/golyze/golyze/internal/engine"
+	"github.com/golyze/golyze/internal/migrate"
+	"github.com/golyze/golyze/internal/report"
+)
+
+var migrateCommand = command{
+	name:  "migrate golangci-lint",
+	usage: "golyze migrate golangci-lint [--dry-run] [-config .golangci.yml] [-o golyze.yaml]",
+	setup: setupMigrate,
+}
+
+// setupMigrate is `golyze migrate golangci-lint`: it writes golyze.yaml
+// (stdout with -o -), rewrites the suppression comments of golangci-lint and
+// its linters, prints what it did not convert as it was, and records the
+// findings that remain in the baseline. With --dry-run it writes nothing, and
+// exits as `golyze run` would without that baseline.
+func setupMigrate(fs *flag.FlagSet) runFunc {
+	in := fs.String("config", "", "golangci-lint configuration to read; the default is .golangci.yml or .golangci.yaml")
+	out := fs.String("o", "golyze.yaml", "file to write, which must not exist; - for stdout")
+	dryRun := fs.Bool("dry-run", false, "write nothing, and report what golyze finds with the converted configuration")
+	maxDiag := fs.Int("max-diagnostics", 20, "cap for the findings listed when a coding agent runs golyze (0: no cap)")
+	return func(inv invocation) int {
+		dir, err := os.Getwd()
+		if err != nil {
+			fmt.Fprintln(inv.stderr, "golyze:", err)
+			return 3
+		}
+		if *out != "-" && !*dryRun {
+			// create checks again; this is before the work.
+			if _, err := os.Lstat(*out); err == nil {
+				fmt.Fprintln(inv.stderr, "golyze:", existsError(*out))
+				return 2
+			}
+		}
+		res, err := convert(dir, *in, *out)
+		if err != nil {
+			fmt.Fprintln(inv.stderr, "golyze:", err)
+			return 2
+		}
+		r := migrationReport{Checked: res, rel: relativeTo(dir), dryRun: *dryRun, records: *out != "-"}
+		listOther := func(w io.Writer) func() {
+			if !*dryRun && !r.records {
+				return nil // golyze run will list them
+			}
+			return func() {
+				other := slices.Clone(res.Other)
+				for i := range other {
+					other[i].Pos = r.pos(other[i].Pos)
+				}
+				if agentDetected() {
+					report.WriteAgent(w, other, r.rel, *maxDiag)
+				} else {
+					report.WriteText(w, other, r.rel)
+				}
+			}
+		}
+		if *dryRun {
+			r.write(inv.stdout, listOther(inv.stdout))
+			fmt.Fprintln(inv.stdout, "Nothing was written.")
+			return r.exitCode(inv.stderr)
+		}
+		var written []string
+		if r.records && res.Lint != nil {
+			if err := canRecord(res.Lint.ModuleDirs); err != nil {
+				fmt.Fprintf(inv.stderr, "golyze: %v; nothing was written\n", err)
+				return 2
+			}
+		}
+		if *out == "-" {
+			_, err = inv.stdout.Write(res.YAML)
+		} else {
+			written, err = writeMigration(*out, res)
+		}
+		if err != nil {
+			fmt.Fprintln(inv.stderr, "golyze:", err)
+			for _, path := range written {
+				fmt.Fprintf(inv.stderr, "Wrote %s.\n", r.rel(path))
+			}
+			return 2
+		}
+		r.write(inv.stderr, listOther(inv.stderr))
+		for _, path := range written {
+			fmt.Fprintf(inv.stderr, "Wrote %s.\n", r.rel(path))
+		}
+		// The findings are no failure of the conversion; code that could not be
+		// linted leaves it unconfirmed.
+		if r.exitCode(inv.stderr) > 1 {
+			return 3
+		}
+		if r.records {
+			if err := recordMigrated(dir, *out, inv.stderr); err != nil {
+				fmt.Fprintln(inv.stderr, "golyze:", err)
+				return 3
+			}
+		}
+		return 0
+	}
+}
+
+// writeMigration writes golyze.yaml and then the Go files, and returns the paths
+// of those it wrote. It writes nothing when golyze.yaml exists or a Go file
+// cannot be written or has changed since it was read; the paths it returns with
+// an error are those of files that it could not put back.
+//
+// An interrupt does not stop it halfway, which would leave some files rewritten.
+func writeMigration(out string, res *migrate.Checked) ([]string, error) {
+	interrupts := make(chan os.Signal, 1)
+	signal.Notify(interrupts, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(interrupts)
+	staged := &migrate.Staged{}
+	if res.Comments != nil {
+		var err error
+		if staged, err = res.Comments.Stage(); err != nil {
+			return nil, fmt.Errorf("%w; nothing was written", err)
+		}
+	}
+	if err := create(out, res.YAML); err != nil {
+		staged.Discard()
+		return nil, err
+	}
+	files, err := staged.Commit()
+	if err != nil && len(files) == 0 && os.Remove(out) == nil {
+		return nil, fmt.Errorf("%w; nothing was written", err)
+	}
+	return append([]string{out}, files...), err
+}
+
+func convert(dir, in, out string) (*migrate.Checked, error) {
+	if in == "" {
+		var err error
+		if in, err = migrate.Find("."); err != nil {
+			return nil, err
+		}
+	}
+	g, err := migrate.Read(in)
+	if err != nil {
+		return nil, err
+	}
+	keep := out == "-"
+	if keep {
+		out = "golyze.yaml"
+	}
+	if out, err = filepath.Abs(out); err != nil {
+		return nil, err
+	}
+	cfgDir, err := filepath.Abs(filepath.Dir(in))
+	if err != nil {
+		return nil, err
+	}
+	lintDir, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, err
+	}
+	return migrate.Check(g, migrate.Options{ConfigDir: cfgDir, OutDir: filepath.Dir(out), Renamed: filepath.Base(out) != config.FileName, LintDir: lintDir, KeepComments: keep}, func(l migrate.Lint) (*engine.Result, error) {
+		cfg, err := config.Parse(out, l.YAML, engine.Presets)
+		if err != nil {
+			return nil, &engine.ConfigError{Err: err}
+		}
+		return engine.Run(engine.Options{Dir: dir, Config: cfg, CacheDir: cache.DefaultDir(), HonorForeign: l.HonorForeign, Overlay: l.Overlay})
+	})
+}
+
+func existsError(path string) error {
+	return fmt.Errorf("%s already exists and was left as it is; write to another file with -o, or write nothing with --dry-run", path)
+}
+
+// create writes a file that must not exist.
+func create(path string, data []byte) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if errors.Is(err, fs.ErrExist) {
+		return existsError(path)
+	}
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(data)
+	if err = errors.Join(err, f.Close()); err != nil {
+		return errors.Join(err, os.Remove(path))
+	}
+	return nil
+}

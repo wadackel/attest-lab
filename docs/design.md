@@ -1,0 +1,1385 @@
+# golyze design
+
+Status: Draft
+
+## Overview
+
+golyze is a linter for Go. It supports type-aware rules and custom rules, and it aims to run an order of magnitude faster than golangci-lint on a cold run (empty cache). It does package loading, type checking, analysis, and caching in one process. Custom rules written in Go run in the same process: golyze builds itself again with them (see [Go rules](#go-rules)).
+
+Its selling point is a design that assumes an AI agent calls it after every file edit. Speed is a precondition for that. The differentiators are output that shows the agent its next step, repository-specific rules that need no build, and an easy path into large existing repositories. For a repository's own rules, go/analysis analyzers included, golyze does three things:
+
+- It lets the repository enable them while their existing violations stay in the baseline.
+- It reports to an agent only what the agent's change added.
+- It proposes removing a rule whose declared premise no longer holds.
+
+See [Repository rules next to go.vet files](#repository-rules-next-to-govet-files-2026-12-22).
+
+golyze puts weight on letting golangci-lint users move over as they are. It aims to cover, in principle, all of golangci-lint's built-in linters.
+
+The core is written in Go (see [Alternatives considered](#alternatives-considered) for why not Rust). The speed comes from the structure rather than the language. Three points are central:
+
+- Do not make the compiler produce export data for dependency packages.
+- Do not rerun analyzers on dependency packages.
+- Limit the invalidation of dependents caused by a dependency change to the range where the type-check result actually changes.
+
+## Terminology
+
+| Term                  | Meaning                                                                                                                                                                                                                                  |
+| --------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| export data           | A serialized form of the type information for a package's public API. The compiler normally writes it as an `.a` file.                                                                                                                   |
+| shallow export data   | Export data that holds only the package's own types. Types from other packages are referenced by name (the format gopls uses).                                                                                                           |
+| facts                 | The mechanism by which a go/analysis analyzer passes the analysis result of one package to the packages that depend on it (for example, printf's "this function is a printf wrapper").                                                   |
+| early cutoff          | A mechanism that skips re-analyzing dependents when a dependency package changes but its output does not.                                                                                                                                 |
+| public API hash       | A hash of all information that affects the type check of dependents. It covers the same scope as export data, and includes unexported struct fields and embedded types (they affect assignability and the result of `unsafe.Sizeof`). Whether to include declaration positions (line numbers) is an open question; see Open questions and risks. |
+| typerefs              | A gopls mechanism. It walks the graph of symbol references between packages to find the range a change reaches.                                                                                                                          |
+| hook                  | A check that an editor or an AI agent calls on every file edit.                                                                                                                                                                          |
+| lower-bound prototype | A Go program written to obtain the numbers in this document. It does not lint. It measures only loading and type-checking time.                                                                                                          |
+
+## Background
+
+### Why golangci-lint is slow
+
+Most of the time in a cold run (empty cache) goes to compiling dependency packages, not to linting.
+
+- If even one type-aware linter is enabled, loading becomes `go list -deps -export`, which compiles all dependency packages to produce export data (68 of the 122 linters qualify; see `WithLoadForGoAnalysis` in golangci-lint's `pkg/lint/linter/config.go`).
+- Analyzers that use facts (printf, staticcheck's facts analyzers, and others) also run on all dependency packages, including the standard library, when the facts cache is empty (see `buildActionFactDeps` in `pkg/goanalysis/runner.go` and `loadImportedPackageWithFacts` in `runner_loadingpackage.go`).
+- The result-cache key is a hash of all transitive dependencies. Adding one comment line to a low-level package therefore causes every package that imports it to be re-analyzed.
+- The largest share of analysis CPU time is building staticcheck's intermediate representation (`buildir`). It takes 5.3s on a cold run (per-analyzer totals from `golangci-lint run -v`; the total over all analyzers is 14.2s). Enabling govet's nilness or unusedwrite also builds a second intermediate representation, x/tools' `buildssa`.
+
+### Measurements
+
+The measurement environment is as follows.
+
+- Machine: Apple Silicon Mac (12 cores), Go 1.27.4, `CGO_ENABLED=0`
+- Target: the golangci-lint repository (183 packages, 1,245 packages including dependencies)
+- Linters: golangci-lint defaults (errcheck, govet, ineffassign, staticcheck, unused)
+
+"One-file change in a low-level package" means adding one comment line at the end of `issue.go` in the `pkg/result` package, which is imported by 22 packages. No existing declaration moves position. This is the most favorable change for early cutoff.
+
+| Tool | Cold run | Second and later runs | One-file change in a low-level package |
+|---|---|---|---|
+| golangci-lint (main `a6dc024`) | 12.1s / 866MB | 0.64s | 0.99s (CPU 3.0s) |
+| go vet | 12.4s / 280MB | 0.53s | 0.51s (CPU 0.5s) |
+| staticcheck 2026.2.2 | 12.8s / 462MB | 0.46s | 1.00s (CPU 5.3s) |
+| revive 1.17.1 | 9.2s / 330MB | 0.80s | 0.87s |
+| guff (written in Rust; see below) | 0.58s / 354MB | 0.02s | 0.28s (CPU 0.6s) |
+
+- Both golangci-lint and guff analyze `*_test.go` by default (golangci-lint with `run.tests: true`, guff with `tests: run.tests.unwrap_or(true)` in the CLI).
+- The output of guff and of golangci-lint was 145 lines in both cases. However, golangci-lint thins out its output by default (`max-issues-per-linter: 50`, `max-same-issues: 3`), so this does not show that the diagnostics match.
+- In a separate cold run, golangci-lint's loading time was 10.0s of a 11.9s total, spent in `go list -export`.
+- With the run limited to 2 cores, golangci-lint's cold run takes 29.1s (measured with the default configuration, with cgo enabled).
+- go vet uses the output hash of dependency packages as its cache key, so it does not re-analyze dependents when one file changes.
+
+The lower-bound prototype calls `go list -deps -json` without `-export`, parses all packages from source, and type-checks them in parallel with go/types. It excludes `*_test.go` and cgo files (it reads only `GoFiles` and uses `FakeImportC`), and it identifies packages by import path. The results are as follows.
+
+| Step | Time |
+|---|---|
+| `go list` (Go build cache warm / cold) | 0.11s / 0.37s |
+| Whole run (dependencies skip function bodies, no build cache) | 0.56s (0 type errors) |
+| Whole run (dependencies also type-checked down to function bodies, build cache warm) | 0.38s |
+| Dependencies type-checked down to function bodies, plus SSA built for all packages | about 0.8s total (peak memory 2.0 to 2.3GB) |
+
+### Benchmark corpus baseline (2026-12-19)
+
+golangci-lint and guff on the 19 repositories of the `speed` group of the [benchmark corpus](../bench/README.md): 9 to 2,831 packages including dependencies and tests, Go 1.27.5, the fixed rule set (golangci-lint's five default linters, tests included), on the same 12-core Apple Silicon machine. Per-repository medians are in [bench/baseline](../bench/baseline/2026-12-19-darwin-arm64.md). Noise between samples stayed under 5%.
+
+| Scenario | golangci-lint | guff | guff's speedup, geometric mean (range) |
+|---|---|---|---|
+| Cold, empty Go build cache and tool cache (CI) | 2.5 to 76s | 0.10 to 2.4s (8.8s with cgo) | 14x (1.2 to 33x); 23x on 2 cores |
+| Cold, warm Go build cache (developer machine) | 0.60 to 8.5s | 0.10 to 2.3s | 4.5x (2.5 to 8x); 7x on 2 cores |
+| No-change rerun | 0.18 to 1.6s | 0.01 to 0.08s | 24x (12 to 32x) |
+| One-file change, declarations shifted | 0.26 to 8.9s | 0.03 to 1.5s | 4.9x (2 to 127x) |
+
+- The Go build cache decides golangci-lint's cold time (prometheus: 52s empty, 7.5s warm) and barely moves guff's, so the two cold conditions give very different speedups. [Goals](#goals) sets a target for each.
+- cgo is slow for both tools when the Go build cache is empty: go-sqlite3 takes 8.8s and fyne 8.9s with guff. Without cgo, guff's slowest CI cold run is tailscale at 2.4s.
+- After a one-file change guff still takes over 1 second on the two largest repositories (prometheus 1.05s, tailscale 1.48s), above the 0.3-second target.
+- With the same rules, 9 of the 19 repositories get a different number of issues from guff and golangci-lint (golang/text: 476 against 620). A speed comparison means little until the diagnostics match.
+
+### Prior art
+
+- **Oxlint**: A linter for TypeScript written in Rust. Rules run in a single AST traversal and share precomputed semantic information. It started with a design that hands type-aware rules to tsgolint, which is written in Go and uses typescript-go.
+- **guff**: A reimplementation of golangci-lint's linters in Rust. Its license is GPL-3.0-only.
+  - By default it lists packages with its own Rust implementation instead of `go list`, and caches the result on disk (`GUFF_NATIVE_LIST`).
+  - It has its own type checker (about 36,000 lines) and its own SSA. By default it type-checks dependencies and the standard library from source (a path that uses export data also remains).
+  - Custom rules are Rust crates only. Go plugins are not supported.
+- **gopls**: It type-checks dependency packages while skipping function bodies, and caches the result as shallow export data. The cache key includes all the dependency information reachable through typerefs, plus the hash of the dependencies' facts.
+
+### Repository rules next to go.vet files (2026-12-22)
+
+The go.vet files of golang/go#82464 (`GOEXPERIMENT=vetfiles` in Go 1.28) let a repository enable its own go/analysis analyzers in `go test`. They have no baseline: every finding fails the build. Two rounds of experiments measured what that means for agents. They ran on corpus repositories with prototypes kept outside this repository.
+
+- **A go.vet file without a baseline taught agents to turn vet off.**
+  - Setup: 11 tasks taken from kubo, spire and temporal, each given a rule the repository states in prose. Claude Sonnet ran each task four ways.
+  - **Prose only:** 3 of 11 runs added violations.
+  - **A gate at the end of the turn that reported only findings in changed files beyond a baseline:** 0 of 11. All three times the gate fired, the agent fixed the code.
+  - **The rule enabled in go.vet:** 2 of 11. Of the 7 runs that saw go.vet's output, 5 switched to `go test -vet=off`. The output mixed the agent's own findings with the package's old ones, and the agents took them for existing lint. One agent copied the old pattern "to match the surrounding code".
+  - Limits: every violation came from one rule (temporal's `errors.AsType`) and one model, on tasks chosen to touch the rule. Both differences have 95% intervals that touch 0.
+- **Rules written from one past bug rarely caught anything later.**
+  - Agents turned 12 fixed bugs from corpus repositories into analyzers, at a median of 56 seconds and $0.11 each. All 12 built, and 8 flagged the commit that had introduced the bug.
+  - Run over each repository's later history, 11 of the 12 caught nothing real. Of the 24 new findings, 2 were real, both from one rule (`time.After` inside a loop).
+- **Rules from written conventions kept gaining violations, and every one started with old violations.** Four conventions from AGENTS.md and similar files were checked after they were written down. All four gained new violations, at 1.8 to 64 commits a year, and had 1 to 124 violations at HEAD. Only temporal's sample is large.
+- **Agent commits did not introduce more violations than others.** The risk ratio was 0.57 (95% interval 0.30 to 1.07). Agent trailers on squashed commits show only that an agent was used somewhere in the pull request.
+- **A rule can become wrong when its premise changes.** A rule that flags closures capturing loop variables is a false positive once a module's go directive reaches 1.22. In cli, etcd and argo-cd:
+  - before the bump, 0 of 161 commits introduced such a capture;
+  - after it, 25 of 424 did, and they were reviewed and merged.
+- **Not measured:**
+  - cleaning up old violations once and then using go.vet;
+  - whether the conventions that recur are worth enforcing;
+  - whether maintainers accept rules an agent wrote.
+
+### Rules at `shadow` over past commits (2026-12-23)
+
+The question of this experiment was whether `golyze run` over the last commits of a repository, with a rule at `shadow`, is enough to decide on the rule ([#93](https://github.com/golyze/golyze/issues/93)).
+
+- **Setup:**
+  - 424 commits that touch Go files, on the main branches of caddy (102, December 2025 to April 2026), cli (88, the same months) and lazygit (234, May to December 2026). Half of the commits took less than 0.5 to 1.1 seconds, depending on the repository.
+  - 23 built-in rules, and 7 pattern rules written for this: five from conventions in the repositories' `AGENTS.md` and testing guide, two from one fixed bug each.
+  - Findings were followed from commit to commit much as `--changed` matches them ([#59](https://github.com/golyze/golyze/issues/59)). An agent (Claude Opus) read up to 12 added findings of each rule and judged whether acting on them would improve the code by that repository's own standards. For the two rules of cli and the two from a fixed bug, discussed below, all findings were read or checked with a script.
+- **Counting shows how often a rule fires, not whether it is right.**
+  - Two rules for cli's tests looked the same: 55 and 53 findings added in 88 commits, and none of them gone at the end.
+  - All 53 of the one (check errors with `require`, not `assert`) broke the convention. 42 of the 55 of the other (verify the registry of HTTP stubs) were wrong, because its pattern did not look at the lines below, which verify it.
+- **In merged code, almost nothing is fixed.**
+  - Of 1,467 findings added, 1,434 (98%) were still there at the last commit. 12 were fixed, all by commits that applied one rule to the whole repository.
+  - What an author or an agent fixes before merging never shows in the history.
+- **A finding that is gone was mostly not fixed.**
+  - 216 findings disappeared, old ones included. For 100 their declaration or file was gone, for 98 their line had changed, for 5 it was deleted, 5 were suppressed, and 8 were gone although their line had not changed.
+  - Of the 98 changed lines, 60 did what the rule asks.
+- **Few rules can meet the 10% bar as first written.**
+  - Of the 26 rules whose added findings were read, 3 had no wrong one: errors checked with `require` (all 53), `deadlock.Mutex` instead of `sync.Mutex` (all 10), and `for i := range n` (7 of 9 read). Each asks for a spelling that can be replaced mechanically. Only for the first are the findings enough to say that it meets the bar.
+  - A rule from one fixed bug (lazygit: a goroutine must run `utils.Safe`) was right in 17 of 34 findings. Without test files, and with a wrapper that one package has of its own allowed, it was right in 17 of 17.
+  - The other rule from a fixed bug (caddy: compare host names without their case) was clearly right in 2 of 22. One was the bug itself. The other was the same bug in a second function, which was fixed two days later. Both were in the code from the start.
+- **New findings are too few to judge a rule by.** With 30 findings read and none wrong, the share of wrong ones is below 10% with 95% confidence. Of 64 pairs of a rule and a repository, 9 gained 30 findings in these commits, while 30 had that many before the first one.
+- **One comparison does almost as well as following every commit.** Comparing only the first commit with the last gave 1,353 of the 1,434 findings that were added and still there.
+- **A finding at `shadow` can hide an `error`.** golyze keeps one finding per line and does not look at the levels. Turning on a second rule at `shadow`, or at `warn`, made a run with an `error` exit 0. With the rules above, 1,506 of 12,165 findings were hidden by another one on their line.
+- **Limits:** One agent wrote the rules and judged the findings. Neither a person nor the maintainers checked its judgments, and the raw data was not kept. The commits are merged ones, so they do not show how an agent reacts to a finding. The runs on caddy and cli stopped after a quarter and a third of the planned commits, when the disk was full.
+
+## Goals
+
+The time targets below apply to running rules equivalent to golangci-lint's five default linters, including `*_test.go`. They are measured on the `speed` group of the [benchmark corpus](../bench/README.md), which pins the repositories, the Go toolchain, and the golangci-lint and guff revisions.
+
+| Condition | Target |
+|---|---|
+| Cold run in CI: empty Go build cache and empty tool cache | at least 10 times faster than golangci-lint (provisional) |
+| Cold run on a developer machine: warm Go build cache, empty tool cache | no slower than guff |
+| No-change rerun | within 0.1 seconds |
+| After a one-file change in a low-level package | within 0.3 seconds |
+
+- Both cold conditions are targets because the Go build cache decides golangci-lint's cold time and hardly touches guff's. On the `speed-short` group, golangci-lint's cold run takes 2.5 to 11s with an empty Go build cache and 0.6 to 2.4s with a warm one; guff is 7 to 27 times faster than golangci-lint in the first condition and only 2 to 8 times in the second. Measured against golangci-lint alone, the CI condition would be met by any tool that avoids compiling dependencies, while the developer-machine condition is where agents actually run, so it is measured against the fastest known tool.
+- The developer-machine cold target is met when the geometric mean of golyze / guff over the 19 repositories is at most 0.85 and every repository is at most 1.05.
+  - Those thresholds are for 4 CPUs. On 2 CPUs the geometric mean is at most 0.88 and every repository at most 1.15. Six runs of one commit gave means of 0.847 to 0.868 and a worst repository of 1.126; resampled, such a commit misses 0.88 in 3% of runs and 0.85 in 91%.
+  - On 2 CPUs the geometric mean of CPU time is also at most guff's. It has no limit per repository: 9 to 11 of the 19 were above guff in those runs.
+  - Memory is recorded, not a target. golyze's maximum RSS is about 1.9 times guff's, because it runs without proportional GC under a 3GiB limit, and GC is under 2% of its CPU time.
+  - The thresholds leave a margin against runner noise. Without one, a repository near 1.0 would pass or fail from run to run.
+  - The geometric mean is not taken per CPU model. Each repository runs on whatever runner it gets, so a model's mean depends on which repositories landed on it. In one run, AMD EPYC 7763 drew five of the hardest repositories and averaged 0.973; in another it drew five others and averaged 0.795.
+  - The other targets apply to every repository.
+- The Go prototype's status against these targets is in [the performance log](performance-log.md#goals). The figures below are from GitHub's hosted `ubuntu-24.04` runners, 4 cores (two cores with two threads each).
+  - No-change and one-file edits: the p95 of 20 samples is within the bound on every repository and every CPU model seen.
+  - CI cold: golyze is at least 10 times faster than golangci-lint on every repository (geometric mean 0.03 of its time).
+  - Developer-machine cold: met in four runs. The geometric mean of golyze / guff was 0.79 to 0.81, and the worst repository was 1.049 (tools, on AMD EPYC 7763).
+  - On 2 CPUs: met in six runs of the commit that made the own lister the default. The geometric mean was 0.862 on average for wall time and 0.961 for CPU time.
+- The edit scenarios save files as Claude Code does, by renaming a temporary file over the original. An in-place write missed that such a save made golyze run `go list` again.
+
+The time targets are for built-in rules and pattern rules. For up to 100 rules written in Go that use no facts, on 4 CPUs, they are:
+
+| Condition | Target |
+|---|---|
+| No-change rerun | within 0.1 seconds |
+| After editing a function body or an exported API | within 0.3 seconds |
+| After editing `go.mod` | within 0.3 seconds, or twice the time without the rules |
+| Cold run on a developer machine | at most 1.5 times the time without the rules |
+
+- Pattern rules get the last one too, for 100 rules of one shape on lazygit. It is met: at most 1.06 times for rules that name a function and 1.24 for sequences that name none (see [the performance log](performance-log.md#2026-12-23-pattern-rules-look-only-where-the-function-they-name-is-called)).
+  - A no-change rerun with the 100 rules takes 67ms on lazygit (p95). It passes 0.1 seconds, by up to 20ms, on large repositories where the rules find many thousands of issues, which golyze prints again on every run.
+- With 100 such rules split between two rule modules, whose configurations apply to different directories of lazygit, a run costs one more process: about 0.05 to 0.08 seconds more after an edit than with all of them in one module, 1.25 times as long cold, and the same after no change. On a developer machine in use, an edit took 0.26 to 0.35 seconds, so the target above is not always met (see [the performance log](performance-log.md#2026-12-23-the-go-rules-of-several-configurations-run-together)).
+- Editing a rule has no target. golyze then builds itself again and checks every package.
+- The figures for API and `go.mod` edits on the Linux runners are still to be measured.
+
+The one-file change target applies both to the measured change (adding a comment at the end of the file) and to a change that inserts a line in the middle and shifts the positions of later declarations.
+
+- Respond fast enough for an editor or a hook to call it on every edit.
+- Support two ways to write custom rules:
+  - Patterns with type conditions (no build needed)
+  - Rules whose logic is written in Go (using go/ast and go/types as they are)
+- Run existing go/analysis analyzers.
+- Cover, in principle, all of golangci-lint's built-in linters. Map the configuration options to golangci-lint's as well, so that a migration tool can convert them.
+
+### Features for AI agents
+
+They are listed in priority order. Features that close loopholes and features that keep measuring rule precision are almost absent from existing Go tools, so they are the center of differentiation.
+
+#### Close loopholes
+
+When an agent gets stuck, it silences lint with suppression comments or slips past checks. The NCDC case and research such as ImpossibleBench show this.
+
+- Report these as diagnostics in their own right: a newly added suppression comment, a suppression without a reason (off by default), a change that weakens rules in the configuration file, and a change to what a repository rule detects (see [Changing a rule](#changing-a-rule)). New and weaker are judged against the baseline, and a person approves by adding an approval file that shows in the pull request (see [Baseline](#baseline)).
+- Optionally, run the final check in CI with a configuration the agent cannot rewrite (`--config`; see [Explicit configuration](#explicit-configuration)).
+
+#### Keep measuring rule precision
+
+- Require new rules to meet a bar of less than 10% substantive false positives (the same bar as Google's Tricorder). False positives waste the agent's iterations.
+- Provide a path for an agent to report "this diagnostic is not useful" with the rule, a code snippet, and a reason (the equivalent of Tricorder's "Not useful" button).
+- Record, per rule, the rate of fixes, the rate of suppressions, and the number of iterations until resolution, and detect rules that are not effective.
+- Automatically weaken style rules that keep being ignored. Do not weaken rules about correctness or security (Greptile's approach).
+  - "Automatically" means that a command prepares the change; a person merges it.
+  - "Ignored" means judged not useful. Findings that merely stay in the code do not count, because in merged code nearly all of them do.
+- [Measuring a rule](#measuring-a-rule) has the behavior.
+- Let a rule declare the premise it depends on, such as a Go version below 1.22 or a required module.
+  - Where the premise no longer holds, stop reporting the rule and propose removing it.
+  - [Custom rules](custom-rules.md#premises) has the behavior.
+  - Only the `go.mod` of the module decides: its `go` line and its `require` lines. Asking the go command for the version that the build selects, through `replace` and the workspace, would cost a run a `go list`.
+  - The findings of such a rule are dropped after it ran, so that the facts it exports to importers in other modules stay.
+  - A prototype that reads each module's `go.mod` proposed removal exactly in the modules past the premise. It was checked on cli, etcd and argo-cd before and after their go 1.22 bump.
+
+#### Output that shows the next step
+
+- Make "why this is wrong" and "what to use instead" (`hint`) required fields of a rule. Output not only the forbidden form but also the helper to use instead and the premise to respect.
+- Give each fix a safety level (the same distinction as rustc's `MachineApplicable` / `MaybeIncorrect` / `HasPlaceholders`), and let agents apply only the safe fixes automatically.
+- Also report what was fixed automatically. If the agent cannot see a violation that an autofix removed, problems arise when it writes an import and its use in separate edits: the lint between the two edits can remove the import.
+- When golyze detects that an agent called it, print only the failures, briefly (the same as Vitest's reporter for agents). Cap the number of diagnostics and explain how to narrow them down. Make detailed explanations available later through `golyze explain <rule>`.
+- Report syntax errors and type errors first, and state explicitly when analysis was skipped.
+- Show the agent only the violations its change added.
+  - Existing violations stay in the baseline and out of the agent's view.
+  - When a newly enabled rule reported every old violation alongside the agent's own, agents treated the output as noise and turned the check off (see [Repository rules next to go.vet files](#repository-rules-next-to-govet-files-2026-12-22)).
+
+#### Fit into the agent's work loop
+
+- Ship usage instructions for agents inside the binary as skills (`golyze skill get`; see [Instructions for agents](#instructions-for-agents)).
+- Set up `golyze.yaml`, the skill stub, and the AGENTS.md addition with one command (`golyze init`).
+- An agent is told to run `golyze run --changed`. golyze has no hook command and no daemon (see [Not planned for now](#not-planned-for-now)).
+
+#### Let the agent also do the work of adding rules
+
+- A pattern written in `.golyze/rules/` and listed in `golyze.yaml` takes effect with no build. The intended workflow is that the agent writes new rules itself.
+- Provide commands that run the AST dump, trying a rule on a code snippet, and fixing the rule as one loop (`golyze rule`).
+- Start a new rule in shadow mode (record only) or as a warning, measure its precision (see [Measuring a rule](#measuring-a-rule)), and then make it an error. A team can require a reason for suppressions.
+- A rule changes freely while it is `shadow`. Changing what a `warn` or `error` rule detects needs approval.
+- Through a skill for writing rules ([#106](https://github.com/golyze/golyze/issues/106)), propose rule candidates from the conventions written in AGENTS.md, and conversely propose removing from the document the conventions that were moved into rules. In the research done, no tool that actually ships this was found.
+- Do not turn every fixed bug into a rule by default.
+  - Agents write such rules cheaply, but rules written from a single bug rarely caught anything later.
+  - Offer this for bug classes that recur, such as a timer allocated on every iteration of a loop.
+
+### Adoption features (required)
+
+These are features that golangci-lint's configuration does not have (checked against the configuration schema in the same repository).
+
+| Feature | Description | Example in ESLint / Oxlint |
+|---|---|---|
+| Per-file overrides | Change the rule set and settings per glob | `files` in flat config |
+| Shared configuration | Load a configuration distributed as a Go module with `extends` | `extends`, configurations distributed via npm |
+| Baseline of existing violations | Record the number of violations per declaration and rule, and fail only when the number grows. Pull requests never edit the record: approvals are added as new files, and one command shrinks the record. The same record holds suppression counts and a summary of the configuration, to judge new suppressions and weakened configuration. | ESLint's bulk suppressions (when the count is exceeded, all violations of that rule in that file are shown) |
+| Migration | Convert `.golangci.yml` to a golyze configuration | `@oxlint/migrate` |
+
+### API for writing rules
+
+Making the API polished is part of the goal. [Custom rules](#custom-rules) records what is decided. Candidates for the rest:
+
+- A selector syntax like esquery, combined with type conditions.
+- An AST explorer that also shows node types, where a rule can be tried on the spot.
+- Examples in the same file as the rule, as in ESLint's RuleTester (see [Examples](#examples)).
+- Fixes divided into safe fixes and suggestions.
+
+## Non-goals
+
+- Supporting multiple GOOS / build-tag combinations at the prototype stage.
+- Working without a Go toolchain.
+
+## Design
+
+```text
+Package resolution (own lister; go list -deps -test -json for what it does not cover)
+  ↓
+[core]
+  Parse (all packages in parallel)
+  Type check (in parallel, in topological order)
+    Dependency packages: skip function bodies (unless an enabled rule's facts need them)
+    The package itself: down to function bodies
+  ↓
+  Run rules (one AST traversal per phase, dispatching to rules by node kind);
+  with custom rules written in Go, in a copy of golyze built with them
+    Phase 1: rules that need syntax only (run without waiting for type checking)
+    Phase 2: rules that need types (after type checking)
+    Rules that need SSA: build lazily, only for the requested functions (one kind of intermediate representation)
+  ↓
+  Cache (early cutoff)
+```
+
+### Package resolution
+
+golyze lists packages in process, and runs `go list -deps -test -json` (without `-export`) only for inputs it does not reproduce exactly. The own lister produces the same records `go list -e -deps -test -json` would: the same packages, IDs, files, imports, import maps, modules and errors. It covers:
+
+- the module graph of one main module with a pruned graph (go 1.17 or later), of `vendor/modules.txt`, or of a workspace, with `replace` in go.mod and go.work;
+- the `./...` walk: nested modules, `testdata`, `_` and `.` directories, vendor, and go.mod `ignore` directives;
+- file selection through go/build's `Context`, given the go command's tool and release tags, so build constraints, file-name suffixes and `go1.N` tags match;
+- embed patterns, cgo's implicit imports, and the test variants and recompiled copies of `-test`.
+
+It falls back to `go list` for everything else, and the run logs the reason: go lines before 1.17 (an unpruned graph), `exclude` in a workspace module, a main package with a `default.pgo` (go lists copies built for the profile), import paths go rejects, and any package go would report with an error (a missing import, an `internal` violation, an import cycle in a test, two packages in a directory, a case collision). Matching errors byte for byte would mean reproducing the go command's diagnostics; falling back keeps them exact. `GOLYZE_LISTER=go` lists with `go list` alone.
+
+The files the lister reads whole (the Go files of non-standard packages) go to the parser and the hasher instead of being read again. For a file that can change (outside the module cache), the stat is taken before the read, so a hash never pairs new contents with an old stamp. Each file's bytes are released on their first read.
+
+`bench listdiff` compares the two listings field by field per repository and configuration, and `internal/load/testdata/listown` holds fixtures ported from cmd/go's script tests. Both must stay identical; a difference is a bug in the lister, or a case to add to the fallback.
+
+- `-test` generates test variants (such as `p [q.test]`), so identify packages by the `go list` ID, not by import path.
+- Pass each module's Go language version (the `go` line in `go.mod`) to the type check.
+- When `CGO_ENABLED=1` (the default), type-check every non-standard cgo package, dependencies included, from the Go files cgo generates. Faking `import "C"` in a dependency gave C constants no value, and fyne's dependencies then failed to type-check (map keys built from them collide). The standard library keeps faking `import "C"`, since its API exposes no C types.
+  - `go list -compiled` produces these files, but compiles and links all of the package's C code when the Go build cache lacks it (8.4s for go-sqlite3). Running the cgo tool alone writes only the Go side (0.32s there, 4.6s for go-gl's OpenGL headers). The prototype races the two and keeps the winner's files in its cache by the hash of the cgo inputs, so a later run does neither. While `go list -x` prints no command, it is reading the build cache, and the cgo tool runs one package at a time so that its C compilers do not slow it down (threefold on fyne); the first command it prints lifts the limit. The cgo tool gets one extra header, which declares the variable of cgo's not-type probe (`name *__cgo_undefined__2;`) with an incomplete struct type: undeclared, it made gcc search every identifier for a spelling suggestion once per C function or variable, 81 of the 86 seconds of go-gl/gl's cgo step on a Linux runner. Declared, the line is still an error for anything but a type, and cgo writes the same files. The cgo files come in the background: only the cgo packages wait for them, and the rest of the graph is parsed and checked meanwhile.
+  - The `-compiled` listing does not wait for the first: a scan of the patterns' directories for Go files that import "C" under the environment's build constraints starts `go list -compiled -deps` on them alongside `go list -deps -test`. The first listing stays the source of truth: only the packages it reports with cgo files are taken, and any the scan missed, or that the early listing did not produce, are listed after it as before. The early listing stops at its first `-x` command, since a build cache without cgo's output leaves the race to the cgo tool. When the early listing reaches every cgo package, the cgo tool waits until that listing ends or starts building: read from the build cache, the listing finishes first, and the C compilers' work would be thrown away (go-sqlite3's dev-cold CPU time, +15% once the package listing got faster). It starts only on the first run of a configuration with the cache and when the Go build cache directory exists: after that the cgo cache most likely holds the files, and without a build cache the listing would only stop at its first command.
+
+The own lister replaced `go list` because, on 2 CPUs, `go list` was 54 to 260% of the CPU golyze spent beyond guff on the six repositories where golyze was slower (see the improvement log in [the performance log](performance-log.md)).
+
+### Type checking
+
+Type-check dependency packages from source, and the standard library too unless the binary carries its types for the build. Dependency packages skip function bodies unless an enabled rule's facts need them (see [Facts and dependency packages](#facts-and-dependency-packages)). The package itself is type-checked down to function bodies. The type information of dependencies is cached in a form that holds only the public API.
+
+A dependency checked without function bodies is checked against only the imports its checked source refers to by name; the others are given to the checker as empty packages, and a package that only such imports reach is neither parsed nor checked. The driver learns what a dependency refers to when it parses it, so a dependency that is needed only through other dependencies is parsed after all of them, and skipped if none that is needed refers to it. The cache entry of a package records the imports it was checked against, so a later run follows the same imports without parsing. On golangci-lint's own repository this leaves out 238 of 944 dependencies.
+
+### Rule execution model
+
+A rule declares:
+
+- `needs`: which of syntax / types / ssa / facts / cross-package to use (cross-package collects results from multiple packages and decides at the end, as in detecting unused exported functions).
+- `subscribe`: the node kinds it wants to see.
+
+The engine decides which phases to run from `needs`, and builds a dispatch table for the AST traversal from `subscribe`. Adding more rules does not add traversals: one per phase is enough.
+
+### Facts and dependency packages
+
+Each analyzer with facts declares what it needs from a dependency outside the standard library, whose facts ship with the binary:
+
+- **Declarations:** facts that come from declarations (deprecation, enum members, sum types) are computed on a dependency checked without function bodies. A function whose facts come from its body but which a syntactic test can find before type checking (`//go:fix inline`, newexpr's `func f(x T) *T { return &x }`) gets its package checked in full. A dependency whose source holds none of these analyzers' starting texts (`Deprecated:`, `//go:fix inline`, `return &`) cannot give them a fact, so it is checked for its API alone and they do not run on it; an analyzer with no such text keeps every dependency at declarations.
+- **Every body:** an analyzer whose facts follow call chains through any function (contextcheck) checks every dependency in full when it is enabled. Analyzers golyze does not know, such as Go rules with facts, are treated the same way, so their facts stay exact.
+- **None:** facts derived from the bodies of arbitrary functions (printf wrappers, functions that never return, purity, nilness and the like, which staticcheck derives from its IR) are not computed for dependencies, so a check on the package itself sees no such fact about a dependency's function. Computing them made a cold run 3.6x slower on prometheus with golangci-lint's default linters, while on the 19 repositories of the speed group these facts changed no diagnostic of any linter. This is a deliberate difference from golangci-lint, which computes them: it can lose an issue (a call to a printf wrapper in another module is not checked) and, in principle, add one (a call to a dependency's function that never returns is not seen as ending the path).
+
+When a rule needs the facts of dependency packages, compute them once and cache them. Facts depend on the package's type-check result, and the type-check result depends on the types of its dependencies. Even for the same `module@version`, MVS (minimal version selection) can change the versions of dependency packages from build to build, so the version alone cannot be the key. The key includes:
+
+- The key of the package's type-check result (the same as in "Cache" below: the source hash, the public API hashes of all dependencies, and the build conditions).
+- The hash of the facts of direct dependency packages.
+- The rule version.
+
+The module version is used only as a shortcut to avoid computing source hashes. For packages in the main module, `replace` targets without a version, and `vendor/`, use the source hash.
+
+### Cache
+
+- The key of a type-check result includes the source hash of the package itself, the public API hashes of all dependencies reachable the same way as in typerefs, and the build conditions (GOOS, GOARCH, build tags, `CGO_ENABLED`, and the Go toolchain version). Shallow export data refers to types of other packages only by name, so the output hashes of direct dependencies alone would miss a change to the types of a transitive dependency.
+- The key of an analysis result includes the above, plus the hash of the facts of direct dependencies and the hash of the rule contents (the pattern string or the Go source).
+- A no-change rerun returns the previous result without even calling `go list`, after checking that the following inputs are unchanged from the previous run.
+  - The modification time and size of every source file in the previous `go list` result (including local `replace` targets, `go.work` `use` targets, and `vendor/`). To avoid missing an edit within the same timestamp tick, also compare the content hash of recently modified files.
+  - The file list of the target directories (file additions and deletions).
+  - `go.mod`, `go.sum`, `go.work`, and `vendor/modules.txt`.
+  - Environment variables (`GOFLAGS`, `GOOS`, `GOARCH`, `CGO_ENABLED`, `GOEXPERIMENT`, and others), the `go env -w` settings file (`GOENV`), the GOROOT path, and the Go toolchain version.
+  - golyze's configuration and rule files.
+
+#### What the prototype does
+
+- One entry per package, found by the package's own inputs: source hash, configuration (including rule files), golyze build, Go environment and build tags. An entry records, for each dependency, the public API hash and facts digest it was computed with, and is used only while they still hold. Packages are decided in dependency order, and the misses are computed in as few driver runs as early cutoff allows.
+- The source hash of a package that can change holds its module's path, version and go line. It holds the contents of go.mod only while an enabled check may read the file (`Check.IgnoresGoMod` is unset, the default for a new check and for a Go rule whose source does not pass the scan under [Go rules](#go-rules)). The five default linters and pattern rules do not read it, so with only those enabled an edit of go.mod computes only the packages whose dependencies or go line it changed.
+- The public API hash covers the package scope without positions: names, types, parameter names, constant values, methods and type-parameter constraints. It leaves out unexported functions, variables and constants, which importers cannot name (cgo names its helpers after a hash of the files, so a comment in a cgo file changed the hash otherwise). Unexported types stay in, since exported API can expose them.
+- Positions are therefore not in the hash, and inserting a line keeps importers cached. The guard: an entry is not written when one of its issues points into a file outside the package, so a cached issue never carries a stale position from another package.
+- The API hash is deep: it also covers each type of another non-standard package that the package's API names, transitively. Shallow names alone missed a field renamed in `e.X` for an importer that writes `d.New().F.Y`, where `d.T` has a field of type `e.X`. The standard library enters by name, since it changes only with the toolchain.
+- A package that cannot change while one works is frozen: a standard library package of a known build, or a package in the module cache, whose dependencies are all frozen. Its API hash is derived from its own key and its dependencies' frozen hashes, without reading its types, and other hashes refer to its types by that hash.
+- An importer's entry also survives an API change of a dependency when nothing it refers to changed. A computed package records, for each non-standard dependency, the package-level objects its source refers to and one hash over them. An object's hash covers its declaration and every defined type it reaches, transitively, hashed by strongly connected component so the result does not depend on the order objects are asked for. When a dependency's API changes, the entry still holds if:
+  - the dependency's facts digest is the same;
+  - the importer does not import the dependency with a dot, since any name added there can collide with the importer's own;
+  - the objects hash as recorded. The run computes the hash from the dependency's types when it checked the dependency, or takes the one the entry recorded under the dependency's current API. The entry keeps them under up to three earlier APIs of each dependency, so an edit and its undoing need no check.
+
+  The entry is then written again with the dependency's current API. Edits that add a declaration, or change one the importer does not reach, check only the edited package and its dot importers.
+
+  Records leave out what an importer finds without naming it, so in these cases the importer keeps its entry only while every API it sees is the same:
+  - The importer has type or parse errors: a name it failed to resolve is in no record, and declaring that name later must clear the error.
+  - The importer, or a dependency, failed to parse or check, or imports such a package: the driver then skips the analyzers that need sound dependencies, so that state is part of the package's API.
+  - An enabled check finds objects of imported packages by name (`linters.Check.FindsByName`): a Go rule whose source does not pass the scan under [Go rules](#go-rules), or a pattern rule whose `implements` or `assignable-to` names another package's type. No importer records references.
+
+  A hash over objects includes their package's name, and a type of another package is described with its package's name, since messages print types with it.
+- Facts are stored per package with the entry, and their digest takes part in the validity check, so a change that keeps the API but changes facts still recomputes importers. An importer can also read facts of a package it does not import: `d.New().F.Old()` calls a method of `e.X`, and may have to report that it is deprecated. The hash of a type of another package, in the API hash and in the hashes of referenced objects, therefore covers the facts of the type's package, so such a change reaches the importers that reach the type, and no others.
+- The digest covers the values gob sends, not its bytes: gob writes a map in random order, and numbers types in the order a process first meets them. For a fact type with its own `GobEncode` it covers what that returns. Some use gob themselves (`govet/inline`'s, NilAway's), so golyze numbers the types of its own cache entries before any fact is encoded, which gives inline's types the same numbers in every process while only built-in rules are enabled. With a Go rule such as NilAway, the first fact encoded decides the order, so importers can be checked again without need, never too rarely.
+- The fixes of a package's findings are stored in its entry, also by a run that does not ask for them, so `--fix` after a plain run analyzes nothing again. For a no-change rerun they are stored apart from the manifest, which every such rerun decodes, and only a run with `--fix` reads them.
+- Entries are written while the rest of the graph is analyzed: a package's entry goes out once its analyzers and those of the computed packages it imports are done. Linted packages are filtered (`//golyze:ignore`, generated files) first. A run that records an error writes no entry for packages that finish after it. The manifest's directory stamps are taken right after the listing, before the analysis.
+- The facts of the standard library ship inside the binary for known builds (toolchain, GOOS, GOARCH, `CGO_ENABLED`, no build tags or experiments), so a cold run computes facts only for non-standard dependencies.
+- So do the standard library's types, as export data (`go/gcexportdata`, about 1.8MB per build, each package compressed alone): a run of a known build reads the packages it needs instead of parsing and checking them, which took 40 to 110ms of every cold run's critical path. Export data holds only what importers can reach, so facts about other objects in the bundle are skipped.
+- Measured results are in [docs/performance-log.md](performance-log.md).
+
+#### What is removed
+
+What users see is in [docs/cli.md](cli.md#cache). The rules are those of the Go build cache, which also removes after five days what nothing has used ([#82](https://github.com/golyze/golyze/issues/82)).
+
+- The modification time of an entry says when it was last used. Reading a result sets it at most once an hour, so results stay up to an hour longer. Entries that are directories (binaries with Go rules, cgo's output, copies of repositories for `--changed`) are marked at every use, on the directory: the modification time of a binary is part of the key of its results.
+- The removal is part of `golyze run`, with a time budget, rather than a process that golyze leaves behind. `golyze-trim.txt` in the cache holds where the next run goes on, and is empty after the last part.
+- A manifest stays while a run without changes reads it, but the listing, file headers and package results it names can be gone. The next edit then lists the packages again and reads every file.
+- An entry that is a directory is renamed before it is deleted, so it is there as a whole or not at all. A copy of a repository can take many runs to delete. Symbolic links, which such a copy has, are never followed.
+- Two locks keep an entry that is in use:
+  - One per kind, while an entry is looked for and marked as used, since the files of cgo's output are read later in the run.
+  - One per binary and one per copy of a repository, for as long as a run uses it. A run holds its own binary, which it starts again for `--changed`, and those of [other combinations of rule modules](#go-rules). macOS also kills or hangs a process whose file is removed while it starts. So there can be more than ten binaries while runs go on, or when one run needs more.
+- A build that was killed leaves a directory with up to a whole binary in it. The next binary that is stored removes it, since no process holds its lock.
+- Entries can only be stored under the kinds in `internal/cache/kinds.go`, which the removal goes over, and the tests of the commands fail when anything else stays in the cache.
+
+### Coverage of built-in linters
+
+All of golangci-lint's linters (the 119 under `pkg/golinters`) are go/analysis analyzers wrapped by golangci-lint's `goanalysis` package. golyze runs 113 of them, all but the formatters and nolintlint, in its own process. There are two ways to cover a linter.
+
+| Path | Target | Strengths | Weaknesses |
+|---|---|---|---|
+| Port natively into the core | The 5 default linters, and linters that are widely used or slow | Rides on the single traversal and shared type information, and meets the speed targets | Porting effort, and behavior drift from the original implementation |
+| Run the original Go implementation | All other linters | Broad coverage quickly, and behavior matches the original | Its cost is the original's: a second intermediate representation, or a traversal of its own |
+
+Every linter runs as its original implementation today. Native ports are chosen by measured usage and run time (see [the performance log](performance-log.md#native-ports)).
+
+- Between the two, a check can keep the original implementation's logic in a copy that skips, with a cheaper syntactic test, the nodes it cannot report on; the original's own test data then checks the copy. The prototype does this for six staticcheck checks whose time went into its pattern matcher (see [the performance log](performance-log.md#staticcheck)).
+- Checks that share an expensive input can share the work of reading it while keeping their logic. The prototype does this for the checks on staticcheck's IR: one pass finds the call sites 31 of them look for, the IR of imports holds only what the package refers to, and the functions of generated files, whose diagnostics golyze drops, get no body unless a fact reads it, and their package-level initializers stay out of the init function. The upstream test data of every check on the IR checks the result, and the facts are compared with and without the skipped bodies. On roots the same holds for syntax: a check whose diagnostics in a file depend only on that file's syntax, the package's types and facts, and the IR runs without the generated files, with the inspector and the type index built again from the files it sees. Which checks qualify was established by reading each one: of the default linters, ST1000, SA5008, testinggoroutine, hostport, and asmdecl look across files and see every file, as do analyzers with facts or a result. A generated file with a line directive is kept, since its diagnostics may land in another file (cgo's output). gocritic's embedded rule groups likewise share the standard library types their engines import, read from golyze's bundled export data, and gosec's taint analyzers share a call graph built only when one reads it.
+
+- 16 linters (contextcheck, depguard, dupl, errcheck, gocognit, goconst, gocritic, gocyclo, gomoddirectives, gomodguard, gosec, importas, promlinter, revive, unconvert, unused) depend on golangci-lint's own mechanisms (`WithContextSetter` / `WithIssuesReporter`). golyze has a layer of its own that plays the same role (`internal/linters`).
+- Check that behavior matches by running golyze and golangci-lint on the same repository, removing the output thinning (`max-issues-per-linter: 0`, `max-same-issues: 0`), and comparing the diagnostics.
+
+#### Measurement of the Go worker path (2026-12-19)
+
+This was measured before golyze ran the linters in its own process, for a design in which a Rust core hands packages to a separate Go worker. That design was dropped when Go was chosen for the core (2026-12-22). The constraints at the end apply only to it.
+
+A prototype extracts the analyzers by reusing golangci-lint's linter assembly as it is, then runs them with `go list -deps` (without `-export`), type checking from source, and x/tools' `checker`. The target is the golangci-lint repository (184 packages at the root, 1,251 including dependencies), tests excluded, `CGO_ENABLED=0`, on a 12-core Apple Silicon machine. The linters are 11 external linters that do not depend on golangci-lint's own mechanisms (bodyclose, nilerr, errorlint, exhaustive, forcetypeassert, noctx, wastedassign, nilnil, errname, musttag, recvcheck).
+
+| Condition | Go worker | golangci-lint |
+|---|---|---|
+| All caches empty | 1.5s (CPU 10s, RSS 4.3 to 4.5GB) | 10.0s (CPU 80s, 1.1GB) |
+| Only the Go build cache is warm | 1.2 to 1.3s | 1.7 to 1.8s |
+| No-change rerun | not measured (no cache) | 0.55s |
+
+- **Behavior:** It matched the original implementation. On the golangci-lint repository, the diagnostics were compared down to the position, and the only difference was one `//nolint` that the Go worker does not handle. On the x/tools repository, the count matched the 1,646 diagnostics before golangci-lint merges duplicates, and all 1,448 diagnostics it printed were contained in the Go worker's diagnostics.
+- **Speed:** golangci-lint's cold run is slow because of compiling dependency packages (loading takes 8.5s of 9.9s). The Go worker avoids this, so its cold run is fast. But the CPU time is the same, and it only looks fast because it works in parallel. Loading and type checking take about 0.5s before any rule runs, so it cannot match guff's cold run on this repository (0.58s, including tests).
+- **Time per linter:** It varies widely. Most of the analysis time of the 11 linters is one linter, wastedassign (about 0.43s), and 6 of them took 1 to 4ms. Choose the linters to port natively by how widely they are used and by their measured time per linter.
+- **Memory:** 2.1 to 2.25GB remains after GC. This is because the structure keeps the ASTs and type information of all packages, and applying a limit makes it 3 times slower. Adding staticcheck, govet, and ineffassign brought RSS to 6GB.
+
+The constraints on the Go worker path that this showed are:
+
+- **Duplicated type checking:** The Go worker type-checks by itself, so the same work is done twice, once in the Rust core and once in the worker.
+- **The AST cannot be shared:** musttag depends on the deprecated `ast.Ident.Obj`. When parsing without producing it, 6 of 8 diagnostics disappeared with no error. The Go worker has to parse again by itself, and the Rust core's AST cannot be handed over.
+- **Reproducing go/packages information:** Without `pass.Module`, musttag runs `go list` by itself and produced false positives. The information that go/packages provides must be reproduced exactly, including old specifications. This kind of drift is found only by comparing against golangci-lint, so always run it as a regression test against real repositories.
+- **Surrounding processing:** golyze reimplements the exclusion of generated code and the merging of duplicates on the same line. Suppression comments are golyze's own (see [Suppressions](#suppressions)); what they cover is dropped before the merging, so that it does not hide another diagnostic.
+- **Not measured:** with tests and cgo included, the 17 linters that depend on golangci-lint's own mechanisms, and repositories larger than 1,251 packages.
+
+### Memory
+
+Release the AST and type information of a package early, once its analysis is done. staticcheck writes the result for each package to disk and drops it from memory. Memory is recorded, not a target (see [Goals](#goals)).
+
+### Custom rules
+
+Repository rules have IDs of the form `local/<name>`, and a rule runs only when a `golyze.yaml` lists it with a level. There are two kinds: pattern rules, which need no build, and Go rules, which golyze builds into a copy of itself. The decisions below are provisional. Open items are listed under [Open questions and risks](#open-questions-and-risks).
+
+#### Where rules live
+
+- Rules sit in `.golyze/rules/` next to a `golyze.yaml` and belong to that configuration. A configuration that extends it by relative path gets its rules along with its levels: rule definitions flow through `extends` the same way levels do.
+
+  ```text
+  repo/
+    golyze.yaml                    local/no-direct-sql: error
+    .golyze/rules/
+      no-direct-sql.yaml         pattern rule, shared
+      go.mod                     Go rule module, shared
+      ctxfirst/ctxfirst.go
+    services/billing/
+      go.mod
+      golyze.yaml                  extends: [../../golyze.yaml]
+      .golyze/rules/
+        no-float-money.yaml      pattern rule, billing only
+    services/search/
+      go.mod
+      golyze.yaml                  no extends: sees no shared rules
+  ```
+
+  - A file in `services/billing` sees the shared rules and billing's own. A file in `services/search` sees neither. Listing a shared rule there is an unknown rule ID, and the error names the configuration that defines it.
+  - Two visible rules with the same ID are a configuration error, so a module cannot silently replace a shared rule.
+  - `golyze config show` prints, for each rule, the file that sets its level and, for a rule of the repository, what defines it: the file of a pattern rule, the module directory of a Go rule.
+- Remote shared configurations still carry no rules (see [Shared configurations](#shared-configurations)). Sharing pattern rules across repositories is open.
+- `go list ./...` skips directories starting with `.`, so the project never lints or builds `.golyze/rules/` as its own code.
+
+#### Pattern rules
+
+Write the pattern as a snippet of Go code, and combine it with relational operators (`inside`, `not-inside`, `has` and `not-has`) and type conditions. Use ast-grep's syntax and ruleguard's type conditions (type match, assignability) as references.
+
+`subscribe` is determined from the kind of the pattern's root node, so pattern rules can run in the same traversal as built-in rules.
+
+The prototype has no shared traversal. Its pattern rules share an index instead, built once per package: the calls, the statements made of one call, and the blocks holding such a statement, by the last name of the function called.
+
+- A rule that names a function, in the pattern or in the `object` condition on its callee, looks only at the nodes the index has under that name. For a pattern of several statements it takes the rarest of the functions named.
+- A rule that names none tries every node of its root's kind.
+
+```yaml
+# .golyze/rules/no-banned-call.yaml
+options:
+  functions: { type: "[]string", default: [time.Now] }
+message: "Do not call {f}."
+hint: Use clock.Now so tests can control time.
+pattern: $f($*_)
+where:
+  f: { object: { in: $options.functions } }
+examples:
+  invalid: ["func f() { _ = time.Now() }"]
+  valid: ["func f() { _ = time.Unix(0, 0) }"]
+```
+
+- One rule per YAML file. The ID comes from the file name: `no-banned-call.yaml` is `local/no-banned-call`. `message` and `hint` are required.
+- A rule declares its options with a type and a default. `golyze.yaml` sets them like the options of built-in rules, and unknown keys and wrong types are configuration errors.
+  - Options are referenced only in `where` conditions and in the message, never spliced into the pattern text. The pattern alone then decides which nodes the rule subscribes to, and a value in `golyze.yaml` cannot turn the pattern into invalid Go.
+  - A rule has one set of options per file, as built-in rules do. Banning two lists with different messages takes two rules.
+  - Without options, a monorepo that wants a shared rule with a different list per module would have to copy the rule, which undoes the sharing.
+- A `fix` is a suggestion by default, applied by `--fix-suggestions`. `--fix` applies it only when the rule or `golyze.yaml` declares it `safe`. A rule with a fix includes an example of the fixed code ([#101](https://github.com/golyze/golyze/issues/101)).
+  - An agent-written fix should not be applied unchecked. Biome treats plugin fixes as unsafe by default for the same reason.
+
+#### Go rules
+
+- `.golyze/rules/` is a Go module of its own, with its own `go.mod`, so the rules' dependencies stay out of the project's `go.mod`. ruleguard resolves its rule dependencies through the linted module, which breaks in repositories with several modules (go-ruleguard issue #253).
+- Rules are go/analysis analyzers, written with go/ast and go/types. The module lists them in one exported variable (the exact form is open). Third-party analyzers are imported there like any dependency, so `go.sum` pins them and Renovate or Dependabot update them.
+
+  ```go
+  var Analyzers = []*analysis.Analyzer{ctxfirst.Analyzer, nilaway.Analyzer}
+  ```
+
+- The ID is `local/` plus `Analyzer.Name`, whether the analyzer is written in the repository or imported: `local/ctxfirst`, `local/nilaway`.
+- Options in `golyze.yaml` are passed as the analyzer's flags (`Analyzer.Flags`). Unknown keys are configuration errors.
+- Rules are tested with `analysistest` and `// want` comments, like any analyzer. A small Go package from golyze, `hint`, attaches a hint to a diagnostic. It is optional, because imported analyzers do not carry one. Whether a fix is safe is declared in `golyze.yaml` ([#81](https://github.com/golyze/golyze/issues/81)).
+- `hint` is a Go module of its own in golyze's repository, so a rule module that requires it does not take on golyze's dependencies.
+  - The hint travels in the diagnostic, as a suggested fix without edits whose message starts with `hint: `. Other drivers report the same message. Related information would not do: golangci-lint reports each piece as an issue of its own, and `singlechecker` prints it on a line of its own.
+  - golyze reads this form and does not import the package. A rule module therefore keeps the version of the package that its `go.sum` pins, and golyze must keep reading the form for as long as rules use it.
+- golyze builds itself again with the rule modules (self-rebuild), once per combination of rule modules in effect, and caches the binary. The rules then run in the same process, scheduler and cache as built-in rules. The key includes golyze's own build and, for every module in the combination, its `go.mod`, `go.sum` and Go sources, the files its packages embed, and the packages it imports from modules that a `replace` directive takes from a directory. Only the packages it uses count, so a rule module can import a package of the repository it checks without a build after every edit. The binary is built for the machine golyze runs on, also when `GOOS` or `GOARCH` name another. golangci-lint's module plugins returned stale results when the key missed a plugin's version or the source in its subdirectories (golangci-lint issues #6826 and #6950).
+  - The prototype generates a main package that calls `golyzemain.Main` with the modules' `Analyzers`, and builds it in a workspace with golyze's module and the rule modules. The modules are combined with minimal version selection, as `go.work` does. When the combination fails to build, golyze prints the build output and exits with code 2.
+  - One binary per combination, not one per repository: a rule that fails to build stops only the configurations that use it. One binary would also refuse two modules with the same path, or two that import the same analyzer, and the modules would raise each other's dependency versions.
+  - A run whose configurations use several combinations has one process for each. The golyze it starts as, chosen by the configuration of the first target, lints the packages of its own combination and those without Go rules. It starts the binaries of the other combinations as child processes, each of which lints the packages of its combination, and puts the findings together before anything that needs all of them: unused suppressions, the baseline, one finding per line, and fixes.
+    - Every process lists the packages and type-checks what its own packages need. The cached API hashes, facts and findings belong to one binary, so a cold run costs more with each combination. At most one child per four cores runs at a time, because each needs the memory of a run.
+    - A run without changes starts no child. It checks that the binaries are still those the last run used.
+    - A child reads a pipe from golyze to its end and exits, so that the rules do not run on when golyze is killed. This starts once the packages of the rule modules are initialized: an `init` function that never returns is not covered.
+    - A process that a rule starts can outlive the run, and no run waits for it. One started in an `init` function also inherits the lock on the copy that `--changed` lints, so golyze unlocks the copy when it is done, after the golyzes it started have ended. If the one that lints the copy crashes, those that it started in turn end by themselves, which can be a moment after the unlock. A golyze that a signal ends, Ctrl-C included, does not unlock it: the next run with `--changed` then waits, without a message, until that process ends.
+  - A rule module reuses another module's helpers through an ordinary import with `replace`. This is independent of `extends`.
+  - A configuration that enables no Go rule runs the golyze it was started as, except that `golyze explain` of a Go rule builds it, on or off, to read its description, and `golyze baseline record --rules` builds the Go rules that are off for the linted files to look up a `local/` ID that nothing else knows. One that enables a Go rule runs the cached binary in its place: the measured overhead is one process start. golyze replaces its own process (`execve`) with it rather than starting a child, so no signal that ends golyze, `SIGKILL` included, leaves the rules running. Windows, for which golyze does not build yet, needs another way.
+  - The prototype imports golyze from the source tree it was built from. A released golyze has to carry its own module source (or fetch it by version) to rebuild itself; that is open.
+- Running in the same process avoids a second type check: the rules see the core's own `types.Info` and facts, the cache stores their facts with the built-in rules' facts, and early cutoff covers them. The measurements are in [docs/performance-log.md](performance-log.md#go-rules).
+- golyze scans the source of the rule modules while it builds them, to know whether the rules' findings in a package depend only on what the cache tracks: the objects the package's source refers to, its facts, and its module's path, version and go line. If so, Go rules take part in both cutoffs, the one by referenced objects and the one for go.mod. If not, the whole combination of modules takes part in neither, and `golyze run -v` says which line is the reason.
+  - The scan type-checks the rules and goes by permission. A rule may use a list of standard library packages, a few packages of golang.org/x/tools (the analysis API, inspect, ctrlflow, buildssa), and any package whose own source passes. Within these, a rule must not take the scope or the import list of a package other than the one analyzed, ask for the file or line of anything but its own syntax, list all facts, type-check source again, look up members of an SSA program, or read files. Anything unknown fails the scan, which costs time and never a finding.
+  - While a Go rule that fails the scan is enabled, a package's API hash also covers its unexported names, what it imports, and the APIs of its dependencies, and no dependency is left out of the type check. Such a rule can still go stale when it depends on where a dependency declares something, on another file it reads (except go.mod), or on state it shares between packages.
+  - Rule authors declare nothing. A wrong declaration would lose findings without a message.
+  - A test lists the API of go/types and x/tools that leads from one package to another, so that a new Go or x/tools version that adds to it fails until someone decides whether rules may use it.
+- golyze treats the facts of its own analyzers in special ways, and knows those analyzers by the type of their facts. A Go rule may have the name of one of them.
+- The facts of Go rules are gob-encoded like those of built-in rules, so a rule's fact types must be gob-encodable. A fact that is not fails the run with the analyzer's name; one whose empty value alone cannot be encoded (NilAway has such a type) is fine.
+- A package reads the facts of a Go rule on the packages it imports in encoded and decoded form on every run, with or without the cache, as under `go vet`. What the encoding leaves out (unexported fields, facts on objects importers cannot name) is therefore missing from the first run on, instead of only once the cache is used. golyze prints no warning about it. The facts of golyze's own analyzers skip this step, because a test shows that encoding them loses nothing an importer reads.
+- A rule that lists all facts gets those about the standard library from its source instead of from the export data golyze carries, which leaves out what importers cannot reach.
+
+#### go.vet files
+
+golyze aims to read the `go.vet` files of golang/go#82464 and run the analyzers they enable, but not for now. Go 1.28 RC 1 has them behind `GOEXPERIMENT=vetfiles`. The time to start is when Go has them without the experiment, and repositories that use them ask for it.
+
+- A repository can already share its analyzers: a `go.vet` file can name one from `.golyze/rules/` when the project's `go.mod` requires that module and replaces it with the directory (checked with Go 1.28 RC 1).
+- `//nolint` has no effect on the findings of `go test`, and `go vet` does not run these analyzers.
+
+- A go.vet file has no baseline, so a rule enabled there fails `go test` until every old violation is fixed. golyze would report only what a change adds, so the rule can start working before that.
+- Once golyze reads the files, a repository lists its analyzers once, in the standard place, and golyze stays an addition to `go vet` rather than a replacement for it.
+- Open: how a rule enabled in both a go.vet file and `golyze.yaml` gets its level.
+
+#### Changing a rule
+
+- A change to what a rule detects needs approval when the rule runs as `warn` or `error` in any configuration. golyze reports the change as a diagnostic, and `golyze approve` approves it, as for a weakened configuration. Otherwise an agent stuck on a rule could add one exclusion to the rule file and pass, with no change to `golyze.yaml` for `golyze/weakened-config` to see.
+  - What counts: `pattern`, `inside`, `not-inside`, `has`, `not-has`, `where`, option defaults, `fix`, and `premise` in a pattern rule, and the source of a Go rule module except its tests.
+  - What does not count: changes to only `message`, `hint`, or `examples`, which do not change what is detected, and dependency updates in `go.mod` and `go.sum`. A dependency bot cannot run `golyze approve`, and its pull requests are reviewed as usual.
+  - A rule that is `shadow` in every configuration changes freely, so writing and refining a rule happens in `shadow`. Lowering a rule to `shadow` in order to edit it is itself a weakened configuration.
+  - Adding a rule needs no approval.
+- The record of what each rule detected when it was last approved sits next to the rule directory, and `golyze baseline compact` writes it, as it writes the configuration summaries. A change to a shared rule therefore needs one approval, in the `.golyze/approvals/` beside the rule, not one per module that uses it.
+- `golyze rule rename <old> <new>` ([#94](https://github.com/golyze/golyze/issues/94)) renames the rule file and rewrites the `golyze.yaml` files and suppression comments that name it, as `golyze migrate` does for built-in rules. It also adds an approval file that moves the allowance from the old ID to the new one, as `golyze baseline move` does.
+- A rule that fails to load, parse, or build is a configuration error (exit code 2), never skipped. ruleguard logs and skips broken rule files by default, and a Biome plugin under `overrides` never ran, with no message (Biome issue #12850). A rule that silently does not run looks like a clean result.
+
+#### Examples
+
+- Each pattern rule carries at least one invalid and one valid example, and `golyze rule test` runs them. ast-grep fails a test run that matches no rule or runs no case. The prototype implements this, plus `golyze rule try <rule.yaml> <file.go>` for writing a rule in a loop and `golyze rule ast <file.go>[:line]` for the syntax tree, types and object names that rules see. Both check the file together with its package, so that a name of the package is the one `golyze run` matches. Examples name standard library packages without importing them; golyze adds the imports before type-checking an example.
+- `golyze run` also runs the examples of each enabled pattern rule whose file changed since they last passed. A change that breaks its own examples then fails the next run with exit code 2, even when the agent did not run `golyze rule test`.
+  - Only examples that type-check with the standard library alone are run. One that imports or names anything else can break without a change to the rule, when a package of the repository changes or in another module that shares the rule. An unused variable or import does not count as a type error.
+  - `golyze run` adds the standard library imports itself and never asks goimports, which looks in the current directory and the module cache too. `golyze rule test` still does, so that examples may use the repository's packages, and so do `golyze rule try` and `golyze rule ast` for code they check alone.
+  - An example is left out when two standard library packages fit a name it uses, such as `template.New`, because goimports may take either. `crypto/rand` is preferred as goimports does, and a later major version such as `encoding/json/v2` only serves what no other package has.
+  - Standard library packages are read from GOROOT, never from a vendor directory or GOPATH. A GOROOT that an update of Go removed is replaced by the go command's, and cgo is off where the go command turns it off. A package that still cannot be loaded is an error rather than a reason to leave the example out, unless another package fits the name.
+  - That a rule passed is cached under its file's content, golyze's build, GOROOT and the target platform. Runs with no change do not look.
+- The cost allows it: the standard library's types are loaded once per run, and checking 100 rules with two examples each takes about 1 second, one rule 0.08 seconds (macOS).
+
+#### Measuring a rule
+
+None of this is built yet. The numbers come from [Rules at `shadow` over past commits](#rules-at-shadow-over-past-commits-2026-12-23).
+
+- **How often a rule fires does not decide on it.** Two rules gained 55 and 53 findings in the same commits, of which 42 and 0 were wrong. Someone has to read findings.
+- **Sample ([#161](https://github.com/golyze/golyze/issues/161)):** `golyze rule sample <rule>` picks 30 findings to read, from the code that exists.
+  - With 30 findings and none wrong, the share of wrong ones is below 10% with 95% confidence.
+  - Waiting for new findings takes too long: 9 of 64 pairs of a rule and a repository gained 30 over the measured commits, while 30 had that many from the start.
+- **The bar of 10%** can be met, but by few rules as first written: 3 of 26 had no wrong finding among those read, and only one of them had 30 to read. Reading the wrong findings shows how to narrow a rule. One from a fixed bug went from 17 right of 34 to 17 of 17.
+- **Judgments ([#161](https://github.com/golyze/golyze/issues/161)):** `golyze feedback <rule> <file>:<line> --useful`, or `--not-useful --reason "..."`, records what a person or an agent found.
+  - Each is a new file under `.golyze/feedback/`, with the layout and naming of the [approval files](#what-is-committed) and the same record of what the rule detects as in [Changing a rule](#changing-a-rule). Pull requests therefore do not conflict.
+  - It also has the rule's options. A judgment stops counting when a repository's rule or the options change, or when the rule is turned off for its file. Otherwise the judgments from before a rule was narrowed would still speak against it.
+  - A judgment changes neither the result of a run nor the allowance, so it needs no approval. A team can leave the directory out of its CODEOWNERS entry.
+  - Rejected: keeping judgments on the machine. One checkout says little, and nobody else would see them.
+  - Rejected: using the reasons in `//golyze:ignore` instead. They miss a wrong finding that an agent obeyed, and `shadow` findings, which nobody suppresses.
+- **Runs ([#162](https://github.com/golyze/golyze/issues/162)):** `golyze run --changed` notes how the findings it showed before ended, and after how many runs.
+  - Merged commits do not show this: of 1,467 findings added, 1,434 were still there at the end.
+  - The totals stay on the machine, shared by all checkouts of a module, in a state directory of their own. They are not kept in the cache, which can be deleted at any time. Nothing is sent anywhere.
+  - Rejected: no such log. golyze could then not say how often findings are fixed. It has no numbers across a team.
+- **What counts as fixed:** the finding is gone while its rule runs unchanged at the same level, the package type-checks, the declaration still exists, the line changed, and no suppression covers it. Findings that were removed or suppressed, or whose rule changed, are counted apart.
+  - This overcounts: of 98 such changes in merged commits, 60 did what the rule asks.
+  - It also misses fixes on another line, such as a `defer reg.Verify(t)` added below the line of the finding. A finding that is gone while its line is unchanged is counted apart as well, since a change to other code can end it too.
+  - The number is shown with both notes, and never decides alone that a rule is named or lowered.
+  - Rejected: counting every finding that is gone. For 100 of 216, the declaration or the file was gone.
+- **Totals ([#163](https://github.com/golyze/golyze/issues/163)):** `golyze rule stats` prints both kinds of numbers, and names the rules with more than 10% of their judged findings not useful.
+  - The share counts only findings that `golyze rule sample` had picked. Those reported on their own are mostly bad ones and are shown apart.
+  - Below 30 judgments it says that there are too few, unless every finding was judged.
+  - It says that a rule meets the bar when the share is below 10%. That is an estimate: only 30 judgments with none wrong give the 95% confidence above.
+- **Lowering a level ([#164](https://github.com/golyze/golyze/issues/164)):** `golyze rule demote` lowers a style rule from `error` to `warn` when at least 30 sampled judgments are committed and more than 10% of them are not useful.
+  - It writes the change to `golyze.yaml` and an approval file with the numbers, since a lower level is a [weakened configuration](#new-suppressions-and-weakened-configuration). A scheduled job runs it and opens a pull request, as for `golyze baseline compact`, and a person merges it.
+  - Unlike `golyze approve`, the job asks nobody before it writes the approval file. The person who merges the pull request approves. An agent asks the user before it runs the command, as for `golyze approve`.
+  - A rule that is not marked as style is never touched. golyze marks its built-in rules. A repository marks its own with `style: true`, in the file of a pattern rule, or next to the level of a Go rule in `golyze.yaml`.
+  - Rejected: a run that ignores the level when the numbers are bad. The same commit would give different results as judgments are added, and `golyze/weakened-config` would not see it.
+  - Rejected: only naming the rule. Someone would have to write the change and its approval by hand, and until then the rule keeps failing runs.
+
+#### Running repository code
+
+- With Go rules, `golyze run`, `golyze baseline record` and `compact`, `golyze migrate golangci-lint` when it records what remains, and `golyze config show` build and run code from the repository, without asking, and so does `golyze explain` of a Go rule or of the linter `local`, also when no Go rule is on. `golyze baseline record --rules` also does so for a `local/` ID that is neither a pattern rule nor a Go rule enabled for the linted files, with the Go rules that the configurations of the run and that of the start directory see. The documentation says so. Pattern rules run no code. `golyze rule try` and `golyze rule ast` load the package of the file they are given as `golyze run` does, so for a package that uses cgo they run the C compiler with the flags its files ask for.
+- The paths that start golyze automatically already ask for consent. Claude Code asks the user to trust a folder before running the hooks it defines, and editors gate extensions behind workspace trust (vscode-go does not run in untrusted workspaces). Developers also run `go test` and `make` in the repositories they lint.
+- A trust step in golyze, like `direnv allow`, would add a step for every developer and CI job, and an agent can run that step itself.
+- The Go team chose differently for `go.vet` files (golang/go#82464, see [go.vet files](#govet-files)): workspace analyzers run only under `go test`, and `go vet` and gopls would need explicit consent.
+
+### Configuration
+
+golyze reads `golyze.yaml`: a table of rules keyed by check-level rule IDs. Without one, it runs `golyze:recommended`. The decisions below are provisional. Open items are listed under [Open questions and risks](#open-questions-and-risks).
+
+```yaml
+# Shared configurations from modules and several builds do not work yet (planned).
+extends:
+  - golyze:recommended
+  - github.com/acme/go-lint-config@v1.4.0
+
+rules:
+  govet/printf: error
+  staticcheck/ST1000: off
+  staticcheck/ST1003:
+    level: error
+    options:
+      initialisms: [ID, URL, HTTP, GRPC]
+  gocyclo/high-complexity: { level: warn, options: { min-complexity: 15 } }
+  local/no-direct-sql: shadow
+
+overrides:
+  - files: ["**/*_test.go"]
+    rules:
+      errcheck/unchecked-error: off
+      local/use-testutil-helpers: error
+
+ignores:
+  - "internal/gen/**"
+
+builds:
+  default: {}
+  integration: { tags: [integration] }
+```
+
+#### Rule IDs and values
+
+- Every rule ID has two parts, `linter/check`: `staticcheck/SA4006`, `govet/printf`. A linter with a single check still gets a check name (`errcheck/unchecked-error`). golyze's own rules use `golyze/`, and repository rules in `.golyze/rules/` use `local/`.
+  - The rule ID is the key for `golyze explain`, per-rule precision metrics, suppressions, and the baseline. One shape lets all of them handle it the same way.
+  - golangci-lint selects whole linters, and each linter has its own vocabulary for its checks: `checks: ["all", "-ST1000"]` in staticcheck, `enable` in govet, tags in gocritic, a `rules` list in revive.
+- A value is either a level, or `{ level, options }`. A Go rule can also have `style: true` there once [#164](https://github.com/golyze/golyze/issues/164) is built. Levels are `off`, `shadow` (record only), `warn`, and `error`.
+- Options belong to rules. There are no linter-wide settings: staticcheck's `dot-import-whitelist`, `initialisms`, and `http-status-code-whitelist` are each read by a single check (ST1001, ST1003, ST1013).
+- A linter declares every option in code with its name, type and default (`linters.Option`), and nothing else defines options: the checks on `golyze.yaml`, and the output that lists options, read the declarations. Each run starts from the defaults, so one process can run a linter with several sets of options.
+- The top-level keys are `extends`, `rules`, `overrides`, `ignores`, and `builds`.
+
+#### Format
+
+- YAML only. YAML is the dominant configuration format in the Go ecosystem: GitHub code search finds about 73,000 `.golangci.yml` / `.golangci.yaml` files against about 640 `.golangci.toml` files, and goreleaser, sqlc, buf, gqlgen, and mockery all use YAML.
+- golyze accepts no second format. ESLint's flat-config posts call accepting several formats "in hindsight, to not be a great idea": rules came to depend on values only the JavaScript format could express. One format also means one code path when golyze edits the file.
+- Unquoted `off` is read as the string `"off"`, although YAML 1.1 reads it as `false`.
+- golyze edits `golyze.yaml` (migration, adding rules, rule renames) while keeping comments and formatting. Which Go library to use for this is open. Appended entries use block style even when the surrounding entries use flow style.
+
+#### Composition
+
+- Order: the entries of `extends` from left to right, then the file's own `rules`, then the matching `overrides`. Later entries win.
+- A redefined value replaces the earlier one entirely. This covers a rule's level and options, and the `ignores` and `builds` lists. The file alone then shows the full value. The cost: overriding one option of a rule from a shared configuration resets the other options set there to the rule's defaults.
+- A finding follows the options in effect for the file it is in. Linters keep their options in variables, and some rules look at several files, so golyze runs a rule on the whole package once for each set of options its files have, and keeps the findings in the files that have that set. The runs with other options start when every analyzer of the run before is done, and share its parsing and type checking.
+  - Facts are computed once, for all packages. An option that facts depend on, and every option of a Go rule, whose code may read a flag only once, must have one value in all entries that turn the rule on. Otherwise golyze exits with code 2 and names the rule. For a Go rule, this is per combination of rule modules, since each has a process of its own. The check looks at the entries and not at the files they match, so that the same configuration does not fail for some targets only.
+  - An entry that turns a rule `off` does not count. Rules that share a setting with it, as those of gosec do, keep the setting.
+- Rules are enabled in groups through presets:
+
+  | Preset | Contents |
+  |---|---|
+  | `golyze:recommended` | golangci-lint's default linters, and golyze's own rules about [the comments of other tools](#comments-of-other-tools) and [new suppressions and weakened configuration](#new-suppressions-and-weakened-configuration) |
+  | `golyze:<linter>` | the checks the linter enables by default |
+  | `golyze:<linter>/all` | all checks of the linter |
+
+  Every rule in a preset is `error`. In golangci-lint, any issue fails the run, and `severity` only changes how output is labeled.
+- No categories and no wildcards. In Oxlint, the per-rule settings of a shared configuration win over the consumer's categories, so a consumer's `pedantic: off` does not turn off a shared configuration's pedantic rule. A rule filed under an unexpected category can also stay disabled without anyone noticing (React Hooks' `rules-of-hooks` sits in `pedantic`).
+
+#### Lookup
+
+- Each file uses its nearest `golyze.yaml`, wherever golyze starts. Configurations are not merged with their ancestors. A nested configuration that wants its parent's settings extends it by relative path: `extends: [../../golyze.yaml]`.
+  - The files of a package are in one directory, so a package has one configuration. A rule runs only on the packages whose configuration turns it on. The rules that need facts run on every package for the facts, and only the findings of the configurations that turn them on are kept.
+  - `go.mod` has the configuration nearest to it. A check that reports there runs when that configuration turns it on, whatever package golyze runs it on.
+  - `--changed` lints both sides with the current configurations: a file at the base gets the `golyze.yaml` nearest to its place in the working tree. For a package that the change moved, that is its new place. Turning a rule on in a nested configuration therefore makes no old violation new. See [Changed files](#changed-files).
+  - A cached result depends on the configuration of its package and on the options of the rules with facts, not on the other configurations of the run.
+  - The Go rules of a configuration run only on its packages, in a process for each combination of rule modules (see [Go rules](#go-rules)). A package that the process for its combination did not lint is an error, because a rule that silently does not run looks like a clean result.
+  - ESLint's flat-config posts say that "in hindsight", they would have removed the configuration cascade. Users did not notice configuration files in ancestor directories.
+- There is no root configuration and no `root` flag. Every key, `builds` included, can appear in any `golyze.yaml`. A nested configuration with no `extends` stands alone.
+  - Configurations with different build tags in one run exit with code 2, and the error names two of the files. This also covers a directory whose files the tags of the run leave out, which `go list` does not mention. Loading the packages separately for each distinct set of builds is what the design wants instead; it is open.
+- `files`, `ignores`, and local `extends` paths resolve relative to the directory of the file they are written in, also when another configuration extends that file.
+
+#### Scoping
+
+- An `overrides` entry has `files` (globs) and `rules`, nothing else.
+  - No `extends` inside `overrides`. ESLint's AND-merging of `files` and `excludedFiles` under `extends` in `overrides` was, in its authors' words, "confusing even to us".
+  - No `builds`. Build conditions apply to a whole package, and a glob can split one.
+- Globs support `!` for negation.
+- `ignores` takes globs.
+  - Files with the `// Code generated ... DO NOT EDIT.` header are excluded by default.
+  - Ignored files are still type-checked as dependencies. Only their diagnostics are dropped.
+  - `.gitignore` is not read, so the linted files match the files Go builds. `go list ./...` already skips `testdata`, `vendor`, and directories starting with `_` or `.`.
+- Test files are always loaded. To skip them, add `**/*_test.go` to `ignores`; golyze then skips loading test variants of packages. Any other glob that covers test files only drops what is reported in them. A rule for test files only is enabled in an `overrides` entry for `**/*_test.go`.
+- `builds` names build conditions (tags, GOOS). With several, golyze would load packages once per build and merge the diagnostics, labeling those that appear only in some builds.
+  - A single load cannot cover every file: pairs such as `wireinject` and `!wireinject` define the same names.
+  - Packages whose files do not depend on the conditions should be able to share cache entries across builds (not yet measured).
+  - golyze implements one build. For another, run it again with `GOFLAGS=-tags=...` or `GOOS=...`.
+  - `golyze run --changed` names each changed file that the build leaves out, such as one behind `//go:build integration` ([#59](https://github.com/golyze/golyze/issues/59)). `golyze run` does not: rclone has 124 such files, most of them for another OS, and would list them every time.
+- Not in the configuration: the Go version (read from `go.mod`), output format, concurrency, issue limits, and diff-only modes. These are CLI flags (see [Command line](#command-line)), because agents, humans, and CI want different output from the same repository.
+
+#### Shared configurations
+
+- `extends: [github.com/acme/go-lint-config@v1.4.0]`. golyze fetches the module with `go mod download`, so GOPROXY, GOPRIVATE, and the checksum database apply. Only the first run needs the network; later runs read the module cache.
+  - Mutable versions such as `latest` are rejected.
+  - Pinning through `go.mod` does not work: a plain `require` with no importing package is removed by `go mod tidy`. A `tool` line survives `go mod tidy`, but `tool` is meant for commands.
+- Shared configurations may reference built-in rules and presets only. ESLint calls re-creating module resolution for name-based `extends` and `plugins` "one of our biggest regrets about eslintrc". Shipping custom rules through shared configurations would bring back that dependency problem.
+- Extending a local file by relative path resolves no modules, and it does bring the rules defined next to that file (see [Where rules live](#where-rules-live)).
+- When to build it, and whether such a configuration may bring rules of its own, is open ([#84](https://github.com/golyze/golyze/issues/84)).
+
+#### Errors and upgrades
+
+- A `local/` rule runs only when `golyze.yaml` lists it. The configuration then lists every active rule with its level, and lowering a rule's level always shows up as a configuration change.
+- Unknown rule IDs, unknown keys, and wrong option types are configuration errors. golyze suggests the nearest valid ID and exits with a code distinct from the one for diagnostics. Otherwise, a typo such as `govet/prinft: error` would leave the rule off while the configuration looks stricter.
+- An unknown rule ID is an error at every level: `govet/prinft: off` would otherwise leave the rule on. The same goes for a linter's older names (`vet`, `gosimple`), which only `golyze migrate golangci-lint` reads, in `//nolint` comments and golangci-lint's configuration.
+- One exception: the names of Go rules are known only by building them, and golyze does not build them only for this check. When a Go rule module is visible and no Go rule is enabled, an unknown `local/` ID at `off` passes.
+- Rules renamed or removed by a golyze upgrade are errors as well. `golyze migrate` rewrites them in `golyze.yaml` and in suppression comments ([#98](https://github.com/golyze/golyze/issues/98)).
+
+#### Tooling
+
+- `golyze config show <file>` prints the configuration in effect for a file, and the file and line each value comes from ([#90](https://github.com/golyze/golyze/issues/90)).
+- `golyze config schema` prints a JSON Schema for `golyze.yaml`, including the options of each rule, for editor completion through yaml-language-server ([#100](https://github.com/golyze/golyze/issues/100)). It is built from the declared options and from the keys golyze reads, and accepts any `local/` ID, so it does not depend on the repository. SchemaStore can follow once there is a release.
+- Changes reported as weakening the configuration (prototype scope), judged against the summary recorded in the baseline (see [New suppressions and weakened configuration](#new-suppressions-and-weakened-configuration)):
+  - lowering a rule's level, or removing a rule
+  - adding to `ignores`
+  - lowering a level in `overrides`
+  - removing an `extends` entry
+  - adding a configuration file
+
+#### Migration from `.golangci.yml`
+
+| `.golangci.yml` | golyze |
+|---|---|
+| `linters.default: standard` | `extends: [golyze:recommended]` |
+| `linters.enable: [staticcheck]` | `extends: [golyze:staticcheck]` |
+| `staticcheck.checks: ["all", "-ST1000"]` | `extends: [golyze:staticcheck/all]` and `staticcheck/ST1000: off` |
+| `govet.enable-all: true` | `extends: [golyze:govet/all]` |
+| `linters.settings.<linter>.*` | options of the rules that read them |
+| `linters.exclusions.paths` and `paths-except` | `ignores` |
+| `linters.exclusions.rules` with `path` and `linters` | `overrides`; `off` under `rules` when the path matches every Go file, as `(.+)\.go$` does |
+| `path-except` | a `!` glob |
+| exclusion presets | rules that are `off`, and rule options: `std-error-handling` becomes errcheck's excluded functions, `comments` the arguments of revive's `exported` |
+| `text` that matches every message of a rule, such as `SA1019: ` | the rule is `off`, for the rule's `path` if it has one |
+| `text` that names what `SA1019`, `noctx`, `shadow` or `G115` report | `ignore-symbols`, `ignore-functions`, `ignore-names` or `ignore-conversions` of the rule, under `overrides` when the exclusion has a path |
+| `text` that fits an option golangci-lint has too | errcheck's `exclude-functions`, forbidigo's `forbid` without the pattern, goconst's `ignore-string-values`, misspell's `ignore-rules`, dupword's `ignore`, and the arguments of revive's `exported` and `unused-parameter` |
+| other exclusions (`text`, `source`) | the rule stays on, and the migration report lists the exclusion with the number of findings it matches |
+| `run.tests: false` | `ignores: ["**/*_test.go"]` |
+| `run.build-tags` | `builds` |
+| `nolintlint` | `golyze/unused-suppression: error` unless `allow-unused` is `true`, and `golyze/suppression-reason: error` with `require-explanation: true`. `require-specific` needs nothing, since a comment always names rules, and `allow-no-explanation` is reported |
+| `linters.exclusions.generated: lax` | the files only lax mode treats as generated, listed in `ignores` (it reads every comment up to and just past the package clause) |
+| `${config-path}` and `${base-path}` in settings | paths relative to `golyze.yaml`; options that hold paths, such as gocritic's ruleguard `rules`, resolve against the directory of the `golyze.yaml` that sets them |
+| `issues.fix` | reported, with `golyze run --fix` as the replacement ([#81](https://github.com/golyze/golyze/issues/81)) |
+| `issues.new-from-rev` and related settings | `--changed` |
+| `//nolint`, `//lint:ignore`, and `#nosec` comments | `//golyze:ignore` comments (see [Migrating suppression comments](#migrating-suppression-comments)) |
+| other `run`, `output`, and `issues` settings | reported as CLI flags to use instead |
+
+golangci-lint selects paths with regular expressions, and `golyze.yaml` with globs. The conversion compares the two on the Go files of the repository, and reports an expression that no glob matches the same files as; it writes no approximation. A glob can select less than the expression only among paths that no file has yet: `pkg/client` becomes `**/pkg/client/**`, which leaves out a later `mypkg/clients`. An expression that matches no file here is converted literally and reported as not confirmed.
+
+The command checks the conversion by linting: once without any exclusion, and once with the converted ones. It compares the findings of all rules, before golyze keeps one per line, with those the original expressions match.
+
+- **The result hides a finding that no exclusion matches:** the part that hides it is left out, and golyze lints again until nothing is left to undo. A rule stays on in the files of that exclusion; an option loses one name, not all of them. A preset that hides some messages of a rule therefore turns the rule off only where the rule reports nothing else. A noisy rule gets noticed; a check that silently disappears does not. A finding that another exclusion matches does not count, since golangci-lint hid it too. Neither does one that a `//nolint` comment hides.
+- **The result hides only some of the findings an exclusion matches:** it stays, and the report lists the exclusion under those that need a decision, with the number of findings left, their rules, the first place and the reason. They count for the exit code. Suppose `std-error-handling` matches 50 unchecked `Close` calls and one `os.Stdout.Write`, and golangci-lint also reports `Write` on another file: the option gets the `Close` functions, and one finding is left. Dropping the whole conversion would bring back all 51 and tell the user nothing more.
+- **A finding goes away though nothing converted covers it:** when test files are ignored, golyze loads them again, since a finding in another file can depend on them. What is still missing is listed in the report.
+- **An exclusion matches no finding:** it is converted where the target is clear, and reported as not verified, since it may be for another OS or other build tags.
+- **The code cannot be linted:** the file is written without the check, the report says so, and the command exits with 3. When only some of it cannot be analyzed, the report names that code.
+
+`--dry-run` writes nothing, lists the remaining findings as well, and exits as `golyze run` would without the [baseline](#baseline) that migrating records them in. It is how to try golyze in a repository that uses golangci-lint, which no longer sees the suppressions once they are rewritten.
+
+`golyze run` does not read `.golangci.yml`. Only `golyze migrate golangci-lint` does.
+
+golyze does not support excluding diagnostics by message text. golyze rewrites messages when it ports rules (adding `hint`, for example), so a regular expression written against golangci-lint's messages would silently stop matching. Some rules have an option that lists the code to leave out instead, by symbol, function, variable or conversion.
+
+The migration turns a `text` into such an option when the expression, tried on the messages the rule can give, selects them by those names. It reports where the two differ: an expression that is open at the end of a name matches longer names too, and the entry for a deprecated package also covers the deprecated symbols in it. An expression that gives only part of a name, such as `SA1019: .*NewClient`, becomes the matching names among the findings in the code. One that selects by the reason in the message is not converted.
+
+errcheck's messages show a call as the source writes it, `resp.Body.Close`, and its option takes functions, `(io.Closer).Close`. An expression that matches whatever stands before the name, such as `.*Close`, therefore becomes the functions of the standard library with that name, from a list golyze embeds, and those that the code calls. One about a certain variable is not converted. An argument of revive's `exported` turns off several messages at once, so it is set only when the expressions together match them all.
+
+### Suppressions
+
+golyze has its own suppression comments and checks them as strictly as the configuration. The decisions below are provisional. Open items are listed under [Open questions and risks](#open-questions-and-risks).
+
+```go
+//golyze:ignore govet/printf format string comes from a vetted template
+msg := fmt.Sprintf(tmpl, args...)
+
+//golyze:ignore errcheck/unchecked-error,gosec/G104 best-effort cleanup, see #123
+os.Remove(tmp)
+```
+
+```go
+//go:build linux
+
+//golyze:ignore-file staticcheck/ST1003 names mirror the C API in libfoo.h
+package foo
+```
+
+#### Why inline comments
+
+- go vet and gopls have no suppression mechanism, and the Go team prefers fixing or removing an analyzer to annotating source (golang/go#50764). That position covers the official tools. Third-party linters keep their own comments (staticcheck's `//lint:ignore`), in the `//tool:directive` form Go reserves for tools: `go/ast` treats `//[a-z0-9]+:[a-z0-9]` as a directive, and gofmt moves directives to the end of a doc comment, so they stay out of documentation (checked with Go 1.27).
+- Without inline comments, a false positive on one line could only be handled by turning the rule off for the whole file in `overrides`, which is weaker.
+- golangci-lint considers its `//nolint` code frozen and plans to deprecate the directive (#6261, #6962). golyze does not honor `//nolint`, `//lint:ignore`, or `#nosec` (see [Comments of other tools](#comments-of-other-tools)), and `golyze migrate golangci-lint` rewrites them (see [Migrating suppression comments](#migrating-suppression-comments)).
+
+#### Syntax
+
+- `//golyze:ignore <rule-id>[,<rule-id>...] <reason>` and `//golyze:ignore-file <rule-id>[,<rule-id>...] <reason>`. The shared prefix lets one search (`golyze:ignore`) find every suppression. staticcheck's `lint:ignore` and `lint:file-ignore` need two.
+- Rule IDs are required, separated by commas without spaces. There is no form that suppresses every rule, no wildcard, and no linter-wide form such as `staticcheck`. golangci-lint accepts a bare `//nolint`, `//nolint:all`, and linter names, each of which can cover many checks.
+- The reason is the text after the first space following the rule IDs, and is optional. There is no separator such as `//` or `--`: the rule IDs are always present, so the boundary is clear. Go tools disagree on the separator anyway (`//nolint:x // reason`, `//lint:ignore X reason`, `#nosec G101 -- reason`).
+- A mistake in a comment is a diagnostic of `golyze/invalid-suppression`, and the comment suppresses nothing:
+  - a space after `//`, no rule ID, an empty one (`a/b,,c/d`), or another word that starts with `//golyze:ignore`, such as `//golyze:ignore-next-line`. golangci-lint's documentation calls `// nolint` invalid, but its code still honors it (checked with golangci-lint 2.16).
+  - an unknown rule ID, with the nearest valid ID as a suggestion, as in the configuration. The exception for Go rules that are not built applies too (see [Errors and upgrades](#errors-and-upgrades)).
+  - the ID of something that cannot be suppressed (see [Checks on suppressions](#checks-on-suppressions))
+  - a comment on its own line with no code directly below it, `//golyze:ignore` above the `package` clause, and `//golyze:ignore-file` after it
+- `golyze/invalid-suppression` is always an `error`, and naming it in `golyze.yaml` is a configuration error. It is a diagnostic (exit code 1), since exit code 2 would hide the other findings behind a mistake in one comment.
+- A space inside the list of rule IDs is no mistake: it makes the rest read as the reason. The rule after the space stays reported, so the slip shows.
+
+#### Scope
+
+Scope is counted in lines of the file as written, whatever `//line` directives say.
+
+- A comment at the end of a line covers that line.
+- A comment on its own line covers the code that starts on the next line, with all of its lines: the outermost declaration, spec, struct field, interface method, parameter, statement, `case` clause, element of a literal or argument list, or other expression that starts there.
+  - The lines between the one with a block's opening brace and the one with its closing brace are left out, for function bodies, function literals, and the blocks of statements. For a `case` clause, these are the lines after the one with its colon. A comment above a function therefore covers its signature, and one above `defer func() { os.Remove(p) }()` covers the whole line.
+  - Other comment lines may stand between the comment and the code, and are covered too. A blank line may not.
+  - In a doc comment, it covers all lines of the doc comment, where `revive/exported` and `godot` report. gofmt moves the directive to the end of the doc comment.
+  - golangci-lint's `//nolint` on its own line covers the whole next node, so one comment above a function silences its whole body (checked with golangci-lint 2.16).
+  - Covering only the next line, as staticcheck does, leaves diagnostics on later lines of a multi-line expression impossible to suppress. Ruff covers the logical line, and RuboCop's `disable-next` covers the next statement.
+- `//golyze:ignore-file` covers the file. It must come before the `package` clause, blank lines in between or not, and is an error elsewhere. staticcheck accepts `//lint:file-ignore` anywhere in the file, where it is easy to miss. Before `package` it joins the package doc comment as a directive, so it does not show in documentation.
+- There are no range comments (start and end). A range works as a small file-level exclusion, and Ruff warns about ranges left open (RUF104).
+- `//golyze:ignore-file` is for the circumstances of one file. `overrides` is for a pattern across files.
+
+#### Checks on suppressions
+
+The syntax above is fixed. What a suppression must contain is checked by rules, so a team can adjust it.
+
+- `golyze/suppression-reason` requires a reason. Its `pattern` option can require a form, such as an issue reference. Without `pattern`, any non-empty reason passes.
+
+  ```yaml
+  rules:
+    golyze/suppression-reason:
+      level: error
+      options:
+        pattern: "(#\\d+|https://github\\.com/acme/)"
+  ```
+
+  Go tools disagree on what a reason looks like, so golyze does not fix one. ESLint checks descriptions in a separate rule (`eslint-comments/require-description`), and revive and gosec make reasons configurable.
+- `golyze/unused-suppression` reports a rule ID that suppressed nothing.
+  - Only rules that ran are judged. A rule that is `off` for the file, a package whose analysis was skipped, and a file in `ignores` are not. A rule that is `off` locally may be `error` in a CI configuration passed with `--config`, and removing its suppression would then fail CI. RuboCop does not judge cops that were not loaded, for the same reason.
+  - A rule ID counts as used when it covers a diagnostic of its rule, also when another comment covers the same one, and in any variant of the package (with or without its tests) that holds the file. While the rule is on, each package's cache entry therefore keeps, for every rule ID in its files, whether it was used, and the run combines them.
+  - With several builds, a suppression used in any build counts as used.
+  - Suppressions also apply to `shadow` diagnostics and count as used. When the rule is raised to `error`, the suppressed places stay suppressed, and precision metrics count them as suppressed.
+  - In a comment with several rule IDs, only the unused ones are reported, as with Rust's `#[expect]`.
+  - `--fix` removes unused rule IDs as a safe fix, and the whole comment when none is left.
+- These two rules are off by default, also in `golyze:recommended` ([#77](https://github.com/golyze/golyze/issues/77)). golangci-lint's defaults check neither, so they would fail a repository right after it migrates, and a comment may be needed only under other build tags. A team that wants reasons turns the rule on later, and `golyze run --changed` then fails only new comments.
+- Syntax errors and type errors cannot be suppressed, and neither can golyze's own rules about suppressions, except `golyze/foreign-suppression`. The errors are reported as `golyze/syntax` and `golyze/typecheck`, which `golyze.yaml` cannot name; `golyze explain` describes them.
+- golyze keeps one diagnostic per line. Those of its own rules about suppressions are left out of the limit: all of them are shown, next to the one about the code. Today a `shadow` or `warn` diagnostic can win over an `error`. The highest level is to win, with `shadow` ones outside the limit ([#160](https://github.com/golyze/golyze/issues/160)).
+- Like other diagnostics, these are not reported in generated files and files under `ignores`. In a package with syntax errors they wait until those are fixed, since the scopes depend on the syntax tree. Only `golyze/new-suppression`, which needs no scopes, goes on in the files without one.
+- A rule renamed by a golyze upgrade makes the comments that name it errors. `golyze migrate` rewrites the comments along with `golyze.yaml`.
+- Suppressions have no expiry date.
+  - No linter surveyed (ESLint, Biome, Ruff, RuboCop, staticcheck, golangci-lint) expires suppression comments, and golangci-lint declined to add it (#6962).
+  - A date that passes fails an unrelated change. eslint-plugin-unicorn's expiring TODO comments do not fail on pull requests by default for that reason. An agent facing an expired date would also just move the date.
+  - `golyze/unused-suppression` catches suppressions whose cause is gone. A team that wants a deadline requires an issue reference with `pattern` and keeps the deadline in the issue.
+
+#### Comments of other tools
+
+- Only `//golyze:ignore` and `//golyze:ignore-file` suppress diagnostics. Two kinds of comment would leave agents and reviewers to know both, and the old one names linters, which hides more than was meant. The comments that golangci-lint and its linters honor hide nothing, whatever the rules in `golyze.yaml` say. For a linter that reads them in the syntax trees, golyze takes them out of the copy that the linter gets (`internal/linters`).
+- `golyze/foreign-suppression` reports each of them, and every other `//lint:ignore` and `//lint:file-ignore`, whether or not it stands at a diagnostic. An agent that writes `//nolint` out of habit is told in the same run what to write. The list is that of [Migrating suppression comments](#migrating-suppression-comments).
+  - The message names the comment to write in that place, with the rules that report where it covers and that the old one names. They are taken from the whole run, before golyze keeps one diagnostic per line, so one message is enough for them. Diagnostics that only the old comment reached, such as those in the body of a function, are not in it: a `//golyze:ignore` belongs at their own lines. A comment that would go above the `package` clause is a `//golyze:ignore-file`.
+  - It is `error` in `golyze:recommended`, since a comment without effect misleads whoever reads it.
+  - The option `allow` lists the comments to leave out, by their first word. It is for repositories that run another tool on the same code, such as gosec for `#nosec`. It does not bring their effect back.
+  - `//golyze:ignore golyze/foreign-suppression` works, for a single comment that another tool needs.
+- There is no option to honor the comments. To compare golyze with golangci-lint, which honors them, the benchmark runs a golyze that is built with the tag `golyze_honor_foreign` ([bench/README.md](../bench/README.md#comments-of-other-tools)). A flag or an environment variable would let whoever runs golyze turn them on again. That build says what it is in every run. `migrate` honors them in the runs that show what they hide.
+- `nolintlint/directive` was a rule about `//nolint` and is gone. The ID is unknown, and the error names `golyze/unused-suppression` and `golyze/suppression-reason`.
+
+#### New suppressions and weakened configuration
+
+- The [baseline](#baseline) records, per declaration and rule, the number of suppressions next to the number of existing violations. It also records a summary of the configuration in effect for each `golyze.yaml`: each rule's final level, `ignores`, and `overrides`.
+  - ESLint's and Oxlint's bulk suppressions do not record inline `eslint-disable` comments.
+- `golyze/new-suppression` reports suppressions beyond the allowance. `golyze/weakened-config` reports configuration weaker than the recorded summary (the changes listed under [Tooling](#tooling)). The comparison uses final levels, so replacing a preset with an equivalent one is not reported.
+- A person approves with `golyze approve` ([#88](https://github.com/golyze/golyze/issues/88) for suppressions, [#89](https://github.com/golyze/golyze/issues/89) for the configuration), which adds one approval file to the pull request. CODEOWNERS can require review of `.golyze/` and of `golyze.yaml`. The skill tells agents to ask the user before running it.
+  - Comparing with the merge base in git, as `--changed` does for what to show, gives no way to approve: the diagnostic repeats on every run until the change merges. It also stops reporting on branches that agents push to directly (see [Why this layout](#why-this-layout)).
+  - Moving a suppression to another package still looks new until `golyze baseline move` moves its allowance.
+- One suppression is one rule ID of a comment without a mistake, whether it hides a finding or not. Counting only those that hide one would need the rule to run, and the number would differ between builds and between levels.
+  - A `//golyze:ignore-file` counts as `package@<file>`. The comment at an import counts as `@<file>`, as a violation there does. With one name for both, a comment at an import that was approved could become one for the whole file, and `golyze baseline move` refuses that step as well.
+  - What is approved is a number. A suppression that takes the place of an approved one in its declaration passes, as a violation does, also when it hides more.
+  - golyze counts them whatever the level of the rule, so `golyze baseline compact` lowers them where it is off, and an approval works for a CI configuration that has it on. `golyze run`, `golyze baseline record` and `--changed` look only where it is on.
+  - `--changed` reports an entry that has more unapproved suppressions than before, when the change added a comment to it or when there are more of the rule in the module. A renamed function with an old unapproved comment is therefore not new, and a comment that moved out of an approved entry is. A comment that golyze reads for the first time after the change counts as one more, also an old one: in a package that had no file in the build, or in a file outside the build that did not parse. It, or the old comment of a function that the same change renames, can then be reported as new.
+  - Declarations of the same name in files of several builds share an entry, as `Open` in `open_linux.go` and `open_windows.go`. golyze reads the comments of the files that the build leaves out for these entries, and counts them. Otherwise a comment approved for one build would make room for a second one in the file of another, which no build would report. A comment that shares no entry with one of the build waits for a run of its own build.
+  - Not reported: comments in generated files and in files under `ignores`, where golyze reports nothing. A `Code generated` header, or a `//line` directive that names such a file, hides everything in its reach, not only this.
+- When a module has no configuration summary at all, weakened configuration cannot be judged, so `golyze/missing-baseline` is reported instead. A new `golyze.yaml` next to recorded ones is reported as weakened configuration. Deleting `.golyze/` therefore fails the run rather than switching the checks off. A package without a snapshot has no allowance, so every suppression in it is new. `golyze init` writes the baseline last. `golyze migrate golangci-lint` records only the violations.
+- `golyze/new-suppression`, `golyze/weakened-config`, and `golyze/missing-baseline` are `error` in `golyze:recommended`, so a repository is protected without having to find these rules first. Until all three exist, `golyze/new-suppression` is off by default ([#89](https://github.com/golyze/golyze/issues/89)).
+  - `golyze migrate golangci-lint` turns them off in the `golyze.yaml` it writes, and says how to turn them on. Moving over should not change how a team works with suppressions. The skill for migrating ([#106](https://github.com/golyze/golyze/issues/106)) has the agent ask the user whether to turn them on.
+  - They do not run without a `golyze.yaml`, so golyze can be tried without a record.
+  - A `golyze.yaml` written by hand gives one `golyze/missing-baseline` finding on the first run, which names the command that writes the record.
+- The rules about suppressions (`golyze/suppression-reason`, `golyze/unused-suppression`, and the three above) cannot be suppressed inline. Turning one off in the configuration is itself a weakening change.
+- Approving together with the change passes these checks, and the approval file stays in the diff. A team that wants more runs CI with `--config`.
+
+#### Migrating suppression comments
+
+`golyze migrate golangci-lint` rewrites existing comments to match the diagnostics they actually suppress. It lints with the converted configuration, once with the comments of other tools and once without their effect, and compares all diagnostics, before golyze keeps one per line. A comment suppresses what it covers for its reader: `//nolint` the next node, `//revive:disable` the lines up to `enable`, `//exhaustive:ignore` the statement or declaration it belongs to.
+
+| Existing comment | Result |
+|---|---|
+| suppresses diagnostics within the scope `//golyze:ignore` has there | `//golyze:ignore` with the IDs of the rules that fired |
+| suppresses diagnostics outside that scope, for example across a function body or at the callers of a function | a `//golyze:ignore` at each of those lines |
+| covers the file: `//nolint` directly above `package`, `//lint:file-ignore`, `//revive:disable` above the first declaration without an `enable`, or ginkgolinter's comment at an `import` | `//golyze:ignore-file` with the IDs of the rules that fired |
+| suppresses nothing, but covers code and names exact rules or linters with a single rule | the same forms with those rules |
+| suppresses nothing otherwise | left as it is, and listed in the report |
+| `#nosec G104 -- reason` | `//golyze:ignore gosec/G104 reason` |
+
+- Few comments cover a body: 28 of 2,070 `//nolint` comments in 33 repositories.
+- A comment that golyze's scope would let hide more than before becomes comments at the lines instead. `//revive:disable-next-line` above a function whose signature spans lines is one.
+- A comment at a line goes to its end. When another comment is there, or the line ends inside a string, it goes on a line of its own above the innermost code that starts on a line and covers it.
+- Reasons are kept, and a comment without one stays without one. That reports nothing, because `golyze/suppression-reason` is off by default. `migrate` turns it on where `nolintlint` required an explanation, and its diagnostics are then part of the result, as `nolintlint`'s were before.
+- Two comments in one (`//nolint:gosec // #nosec G304`) become one, and `/* #nosec G304 */` in front of code moves to the end of the line. Of several names, those that suppress nothing and stand for no single rule are dropped and listed.
+- `nolintlint` is no name to keep, since golyze's rules about comments cannot be suppressed inline. A comment that names nothing else is removed and listed, as is a `//revive:enable` that ends nothing any more.
+- The comments of other tools are golangci-lint's `//nolint`, and those that a bundled linter reads by itself, such as `#nosec`, `//revive:disable`, `//exhaustruct:ignore`, `//exhaustive:ignore`, `//exhaustive:ignore-default-case-required`, `//exhaustive:defrequire=0`, and `ginkgo-linter:ignore-*` (`internal/suppress` holds the list). A run that honors them (`engine.Options.HonorForeign`) shows by comparison the diagnostics they suppress.
+- Comments that tell a linter what the code does or what to check stay as they are and keep working: `//exhaustive:enforce`, `//exhaustruct:optional`, `//bodyclose:handled`, and contextcheck's `// @contextcheck(req_has_ctx)`. They correct what the linter knows, so there is no diagnostic to put a rule ID on.
+- Comments that suppress nothing stay because they may be needed under other build tags or on another OS. So do comments in files that the build leaves out, in generated files, and in files under `ignores`.
+- So do comments in packages where golyze skips analyzers, because the package or one that it imports does not compile: nothing shows there what they suppress. When a run fails in another way, all comments stay.
+- A diagnostic that no comment can account for is not suppressed, even if only the run without the comments' effect has it. For `unused`, `iface`, `contextcheck`, `exhaustruct_v5` and godoclint's rules about package documentation, whose comments reach further than their place, a comment elsewhere can account for one, and the report lists it. So can one in the same file for revive, which also goes by where the code of a diagnostic ends.
+- Some comments stay though they suppress something: `//exhaustruct:ignore,optional`, which also says something about the code, a comment over several lines, one with text that is neither a name nor a reason (`// F reads long files. //godoclint:disable max-len`), one in the C code above `import "C"`, and two `#nosec` that stand together, of which gosec reads only the first. The diagnostics they suppress get comments at their lines all the same, where one can stand, and the old comments have no effect any more.
+- Comments without effect are not brought to life: `//lint:ignore SA4006`, which golangci-lint never read, a `//nolint` with a blank line below, and the second of two stacked `//nolint`.
+- `golyze.yaml` gets `golyze/foreign-suppression`: as `error` when no comment of another tool is left, and as `warn` when some are, so that migrating does not fail CI for comments that stayed. The baseline that migrating writes has only those of this build. A Go file counts when this entry decides the rule there. Those that the build leaves out and those of modules that were not linted count too, and so do those below another `golyze.yaml` that extends this one without an entry of its own. Generated files, files under `ignores` and those of any other `golyze.yaml` do not. The report gives the number of comments and the first one.
+- `//nolint:staticcheck` names a linter, not a rule, so the diagnostics that fire decide the rule IDs.
+- `migrate` lints the rewritten files before it writes any, and reports every difference: diagnostics that came back, that are hidden now, and new ones, such as those of `lll` for a comment that got longer. For this, a run takes the contents of files from memory (`engine.Options.Overlay`). Linters that read a file from the disk by themselves get a copy with the same positions, and what a run finds in such files is not cached.
+- Comments that are left or removed are listed in the migration report.
+- Go files are rewritten in place, since git can restore them. All are written next to the originals first and then renamed, and an error puts back those that were replaced, so it leaves every file as it was. An interrupt during the writing does not stop it. The command names each file it changed. A file that changed during the run, up to its own rename, is an error. `.golangci.yml` stays untouched.
+- `-o -` prints the configuration and changes no Go file. The number of diagnostics in the report then has those that the comments hid.
+
+### Baseline
+
+The baseline records existing violations so that only new ones fail. It also holds the suppression counts and the configuration summaries that `golyze/new-suppression` and `golyze/weakened-config` compare against. It is the next step after [`--changed`](#changed-files), which needs no record but shows the old violations to nobody and fails no run that omits the flag. The decisions below cover the prototype. [Possible extensions](#possible-extensions) lists what would remove more manual steps.
+
+Violations are built: `golyze baseline record`, `move` and `compact`, the comparison in `golyze run`, and recording in `golyze migrate golangci-lint` ([#85](https://github.com/golyze/golyze/issues/85)). So are suppressions: `golyze/new-suppression`, which is still `off` by default, and `golyze approve` ([#88](https://github.com/golyze/golyze/issues/88)). Weaker configuration follows in [#89](https://github.com/golyze/golyze/issues/89).
+
+Everything follows from one rule: a pull request never edits the record, the files under `.golyze/baseline/` and `.golyze/config/`. It only adds approval files and [judgments](#measuring-a-rule), and one command rewrites the record. Rules in `.golyze/rules/` are edited like code (see [Changing a rule](#changing-a-rule)).
+
+#### What is committed
+
+```text
+.golyze/                                      at the module root
+  baseline/<package directory>/snapshot.yaml  counts per entry; written only by golyze baseline compact
+  config/<directory of golyze.yaml>           summary of the configuration in effect for that golyze.yaml
+  approvals/<random id>.yaml                  one file per approval
+  feedback/<random id>.yaml                   one file per judgment of a finding; not part of the baseline
+```
+
+- An entry is a package directory, whether the code is in the external test package (`foo_test`), a declared name, and a rule ID. It holds the number of violations and the number of suppressions.
+  - Declared names are written as in the source: `Open`, `(*Client).Close`, or the name of a package-level type, variable, or constant. `init` functions and `_` declarations can repeat within a package, so they are keyed by file.
+  - Moving a declaration to another file in the same package, splitting a file, and renaming a file leave its entries valid, except those that name the file. Renaming a declaration or moving it to another package does not (see `golyze baseline move` below).
+  - Line numbers are not recorded, so edits elsewhere in the file do not invalidate entries. Message text is not used either: golyze rewrites messages when it ports rules.
+- An approval file states what it allows (an entry and a delta, or a configuration change), where the code is, for the reviewer, and the reason. Its name is random, so two identical approvals stay two files.
+- The allowance of an entry is its count in the snapshot plus the approval files not yet folded into it.
+- A package without a snapshot has no allowance: every violation and suppression in it is new. That is the normal state for a clean package.
+
+#### File formats
+
+Snapshots and approval files are YAML with the same sections. A section maps entries to numbers, one per line and sorted, so that a compaction is easy to review.
+
+```yaml
+# .golyze/approvals/7f3a9c2e51d0.yaml
+violations:
+  "internal/db:(*Client).Close:errcheck/unchecked-error": 2
+  "internal/db:init@client.go:errcheck/unchecked-error": 1
+  "internal/db [test]:TestOpen:staticcheck/SA4006": 1
+```
+
+- **An entry** is written `<package directory>:<declaration>:<rule>`, the same in files, commands and output. Import paths and rule IDs have no colon.
+  - The directory is the one from the module root, and `.` for the root package. ` [test]` after it marks the external test package. Go's own `internal/db_test` could also be a directory.
+  - `@<file>` after `init` and `_` names the file. A finding outside a declaration, such as one about an import, has only `@<file>`, and one in `go.mod` has `@go.mod`. `package@<file>` is a comment for the whole file, and stands only under `suppressions`.
+  - Receivers are written without type parameters: `(*List).Push`. A declaration of several names goes by the first, and so does what a group (`const (...)`) has outside its parts.
+- **Numbers** are totals in a snapshot, and changes in an approval file. One above 1,000,000 or below -1,000,000 is an error, so that no sum overflows and allows anything, and so is such a sum of all files. `golyze baseline move` takes from one entry what it adds to another.
+- **A snapshot** is `snapshot.yaml` rather than `snapshot`, which a package in a directory `snapshot` would need for its own.
+- **An unknown key is an error** (exit code 2), like any file that cannot be read. An approval that an older golyze passed over would look as if nobody had approved.
+- **Other commands add sections and keys**, and the files that exist stay valid:
+
+  ```yaml
+  # .golyze/approvals/93733556431d.yaml
+  suppressions:
+    "internal/db:(*Client).Close:errcheck/unchecked-error": 1
+  at: "internal/db/client.go:42"
+  reason: "best-effort cleanup"
+  ```
+
+  ```yaml
+  # (planned) golyze approve, for a weaker configuration and a changed rule
+  config:
+    "golyze.yaml:errcheck/unchecked-error": warn
+  rules:
+    "local/no-time-now": "9f2c41d8"
+  reason: too many findings in generated clients
+  ```
+
+  - `suppressions` counts like `violations`, and a snapshot holds both. `golyze approve` writes one with `at` and `reason`. It was the first section added, so a golyze from before it exits with 2 on a baseline that has one.
+  - `config` and `rules` give what was accepted: a level, and the hash of what a rule detects (`detects` in a [judgment](#measuring-a-rule)). That is the first 8 hex digits of the SHA-256 of the parts that count under [Changing a rule](#changing-a-rule). Each approval stands by itself, so two that accept different values for one key do not depend on an order.
+  - `at` and `reason` are for the reviewer. Judgments use the same names, next to `entry`, `code` and `useful`.
+- **Names of approval files** are 12 random hex digits. golyze never overwrites a file, but it cannot see the names on other branches. Of 10,000 files, two have the same name with a probability of 1 in 5 million, and git then reports a conflict.
+
+#### Commands
+
+| Command | Who runs it | What it writes | Effect on the allowance |
+|---|---|---|---|
+| `golyze run [--fix]` | anyone | code only, with `--fix` | none |
+| `golyze approve '<entry>' --reason "..."` | a person, or an agent after the user agrees | one approval file | one more suppression for that entry, or one configuration weakening accepted |
+| `golyze baseline record [--rules <ids> \| <paths>]` | a person | one approval file with the violations above the allowance. With `--rules golyze/new-suppression` or `--rules golyze/weakened-config`, the existing suppressions or the first configuration summary | grows to the actual counts |
+| `golyze baseline move '<old entry>' '<new entry>'` | anyone | one approval file that moves allowance from a declaration that no longer exists | total unchanged |
+| `golyze baseline compact` | a scheduled job, or a person in a repository without one | snapshots and summaries, but never the first summary; deletes the approval files it folds in | never grows |
+
+- A single violation cannot be approved. A violation above the allowance is fixed, or suppressed inline and the suppression approved, so every approval points at a line of source with a reason.
+- `golyze baseline record` is for changes that add violations without anyone writing new code: adopting a rule, a golyze upgrade that adds rules or makes one find more, a path removed from `ignores`, a dependency upgrade that deprecates an API. Diagnostics never suggest it. Run after an agent added a violation, it would record that violation too.
+- `golyze baseline move` applies only while the old declaration no longer exists in the code, so it cannot grow the total. A diagnostic on an entry above its allowance names the command when a recorded declaration in the same package has disappeared.
+  - It looks for both declarations in every Go file of the package, also in those that the build leaves out, and does not lint.
+  - Each declaration that is gone is suggested once, for the entry whose number and name are the most alike. The suggestion can be wrong, but following it adds nothing to the total.
+- `golyze migrate golangci-lint` lists the findings that remain, and then records them as `golyze baseline record` does. It lints the files that it wrote, so the number is that of the next `golyze run` also where nested configurations apply. `--dry-run` lists them, says that migrating records them, and exits as `golyze run` would without the baseline.
+- `golyze run --changed` compares with the code before the change, so it reports what the change added even when the baseline has room. For an entry, the change may add as many violations as the allowance grew beyond the allowance before, the violations before, and the old violations that are in it now. For a rule, it may add no more than the allowance grew in total. So renames with `golyze baseline move` make no room, however many follow each other.
+  - Some messages name the function, such as those of `gocyclo/high-complexity`, so golyze cannot follow their violations through a rename. A violation that is gone from an entry whose number the change lowered therefore makes up for one that is new. One fixed and one added in a function that the same change renames then pass together.
+  - When the same change also lowers numbers of earlier fixes with `golyze baseline compact`, golyze cannot tell a violation that was recorded from one in the room that was there, and reports it.
+- What golyze prints or writes for a baseline cannot be steered by its files, which come with any pull request. A symbolic link in it is an error, since golyze would write or remove files outside the repository through it. So is an entry with control characters. A `move` command is named only for entries without spaces and shell syntax.
+- Diagnostics name the next command with its arguments quoted. Method names contain parentheses, which the shell would otherwise parse.
+
+  ```text
+  internal/db/client.go:42:18: this suppression is not approved (golyze/new-suppression)
+    next: fix the code; if it cannot be fixed, ask the user, and after they agree run:
+          golyze approve 'internal/db:(*Client).Close:errcheck/unchecked-error' --reason 'best-effort cleanup'
+  ```
+
+- When an entry is above its allowance, all of its diagnostics are shown, as in ESLint and SwiftLint. Showing only the new ones needs a way to tell old from new within an entry (see [Possible extensions](#possible-extensions)).
+- `error` and `warn` findings count, and the entry does not say which level they had. `shadow` findings, syntax errors and type errors are never recorded or hidden.
+- golyze counts and hides before it keeps one finding per line. Otherwise fixing the finding that is shown would bring up another one on its line that was never recorded.
+- With a file as the target, the numbers of its whole package count, and only the findings in the file are reported.
+
+#### Compaction
+
+- `golyze baseline compact` lints the whole module. It does four things:
+  - For each entry, it sets the count to the smaller of the allowance and the actual count.
+  - It folds the approval files into the snapshots.
+  - It deletes the approval files it folded in.
+  - It tightens each configuration summary to the configuration in effect.
+- It never raises a count and never records a rule that was not recorded, so an agent can run it safely.
+- It shrinks only what the run could see. Entries stay as they are for a rule that is `off` in the configuration used or whose premise does not hold, a package that does not type-check or imports one that does not, and a declaration in a file that the build, `ignores` or its `Code generated` header leaves out. golyze parses every Go file of the package for this: a declaration that is in none of them is gone.
+  - A violation at `shadow` still counts as there, so lowering a rule for a while does not lose its entries.
+  - A violation that only another build finds, in a file that both builds have, is lowered away. golyze cannot know that build.
+  - Whether a suppression is unused shows only while the rule it names is on, so `golyze/unused-suppression` keeps those of a rule that is off.
+- Two branches that each move the same entry merge, and together allow more than was recorded. `golyze baseline compact` then writes nothing and names the entry, when the snapshots would allow more of the rule than the total. Two that made the same rename leave a number that is too high, which it lowers.
+- When an analyzer fails, or a file of the baseline changed during the run, it writes nothing. It removes the approval files before it puts the new snapshots in place, so that no moment has an approval counted twice.
+- A team runs it from one scheduled job on the default branch, which opens a pull request. The owner of `.golyze/` reviews it: it only shrinks counts and removes folded files. Two compactions at once conflict with each other, so they run from that one job. [Configuration](configuration.md#keep-the-baseline-small) has one for GitHub Actions. In a repository without a job, the person or the agent runs it.
+- After it, each package with entries has a file. In cli/cli, with 214 of them, a run without a change took 13 ms longer (48 instead of 35 ms), and one after an edit no longer than before.
+- An entry whose violations were fixed is not a failure: it waits for the next compaction. Until then, one more violation of the same rule in the same declaration passes, except with `--changed`.
+
+#### Upgrades and rule changes
+
+- The pull request that upgrades golyze, or that raises a rule, records the violations it adds with `golyze baseline record --rules <ids>`. The reviewer sees one approval file.
+- In a merge queue, a pull request ahead of it that adds a violation of the new rule makes it fail, and it is retried. Only the upgrade waits; unrelated pull requests are not blocked.
+- Versioned presets, or adding new rules as `shadow` first, would make this rarer (see [Open questions and risks](#open-questions-and-risks)).
+
+#### Why this layout
+
+- A record that pull requests edit breaks at the rate a monorepo merges.
+  - Every fix of an existing violation would edit the record. Two pull requests that edit nearby entries conflict, which forces a rebase and a CI rerun.
+  - Edits can also merge cleanly and wrongly. Suppose two pull requests each approve one suppression in the same entry. Both change its count from 5 to 6, git merges the identical change, and the record says 6 while the code has 7 (checked with local git merges). main then fails `golyze/new-suppression`, and a merge queue ejects the later pull request.
+  - CODEOWNERS works on paths. Guarding such a record would request review on every pull request that only fixes violations, and reviewers would stop reading.
+- Adding uniquely named files never conflicts, including against a compaction that rewrites snapshots and deletes folded files (checked with local git merges). One thing is needed for that: `.golyze/approvals/` must keep a file. When a compaction folds in every approval and a large one resembles the new snapshot, git takes the directory for renamed, and reports a conflict for each approval that a branch adds to it. So `golyze baseline compact` puts a `README.md` there. changesets uses the same pattern for release notes.
+- Records next to the code, in each package directory, would let the code's owner approve. They were not chosen: a compaction that edits or creates a package's record conflicts with a pull request that deletes or renames that package (checked with local git merges). With one directory at the module root, pull requests that move code never touch the records.
+- `merge=union` and custom merge drivers would resolve conflicts in a shared file. GitHub does not document support for them in pull request merges, and users report that it ignores them (community discussion #9288). golyze does not rely on them.
+- Comparing with the merge base in git, without a committed record, is what `--changed` does. It is enough to show what a change added, and is rejected as the record that decides what fails for a third reason as well. On a branch that agents commit and push to directly, the merge base moves with each push, so a committed suppression that was never approved stops being new. A committed record keeps reporting it until someone approves it.
+- Other tools:
+  - ESLint and Oxlint record counts per file and rule.
+  - detekt and Rush Stack's bulk suppressions key by the enclosing declaration, which survives line moves.
+  - ESLint, Oxlint, and PHPStan write their records only from an explicit command.
+  - golyze combines the declaration key with a single explicit writer.
+
+#### What approval guarantees
+
+- An agent can write an approval file as easily as any other file, or run `golyze approve` itself.
+- golyze guarantees that the allowance grows only through new files under `.golyze/approvals/`, one decision with its reason per file. Growth therefore shows in the diff, and CODEOWNERS on `.golyze/` requests review only for those pull requests, for compaction, and for changes to the rules in `.golyze/rules/`. That holds once `.golyze/feedback/` is left out of the entry; otherwise it requests review for each judgment too.
+- Enforcement comes from the hosting platform: a required code-owner review, which the author of a pull request cannot give.
+- Without CODEOWNERS and branch protection, approval is a person reading the diff. The skill and the documentation say so, and do not call it enforcement.
+
+#### Possible extensions
+
+Each removes a manual step at the cost of more machinery. The layout above leaves room for all of them.
+
+- Carrying allowance over automatically when a declaration is renamed or moved to another package, by matching statements with identical text, instead of `golyze baseline move`.
+- Judging rules that are not recorded yet against the merge base in CI, so an upgrade needs no recording step and never waits in the queue.
+- Records in each package directory, so the code's owner approves.
+- A required CI check that proves a compaction only shrinks, so compaction merges without a review.
+- Showing only the new diagnostics of an entry above its allowance, using fingerprints of statements.
+
+### Command line
+
+golyze is a set of subcommands, and `golyze run` lints. golyze is positioned as a replacement for golangci-lint, so its commands map onto golangci-lint v2's: `run`, `config`, and `migrate`; `rules` for `linters`; and `fmt` if formatters are added. The decisions below are provisional. Open items are listed under [Open questions and risks](#open-questions-and-risks). [Command line](cli.md) shows which of these commands work today.
+
+```text
+golyze run [packages | files]    lint
+golyze explain <rule>            a rule's description, hint, examples, level
+golyze rules                     list the rules
+golyze config show <file>        the configuration in effect for a file
+golyze config schema             print the JSON Schema for golyze.yaml
+golyze migrate                   rewrite golyze.yaml for the installed golyze
+golyze migrate golangci-lint     create golyze.yaml from .golangci.yml; --dry-run only reports
+golyze init                      write golyze.yaml, the skill stub, an AGENTS.md line, and the baseline
+golyze approve '<entry>'         approve one suppression or one configuration weakening
+golyze baseline <command>        record violations, move allowance, or shrink the baseline
+golyze rule <command>            write, test, rename, or measure a rule, or dump the AST
+golyze feedback <rule> <place>   record whether a finding was useful
+golyze skill list | get <name>   print usage instructions for agents
+golyze version                   print the version (also --version)
+```
+
+#### Command names
+
+- `golyze run` lints. `golyze` with no arguments prints help.
+  - Of about 40 linters surveyed, only golangci-lint uses `run` for linting. Elsewhere `run` executes a program (`go run`, `cargo run`).
+  - `check` is more common (Ruff, Biome, Trunk, qlty), but it means different things across tools: lint, format, and more (Biome), a type check (`cargo check`, ty), or a format check (dprint).
+  - golangci-lint v2's `run` already runs both linters and formatters. `run` keeps its meaning if golyze adds formatters, and a migrating user changes one word in Makefiles and CI.
+  - Asked with no instructions how to run golyze (27 runs across three Claude models), agents typed `golyze run` 15 times, `golyze <pattern>` 8 times, `golyze check` 4 times, and `golyze lint` never. The guess followed how golyze was described: described as inspired by Ruff and Oxlint, one model switched to `check`.
+- `golyze check`, `golyze lint`, and `golyze <pattern>` with a path-like argument fail with an error that points to `golyze run`. They are not aliases: one name per operation keeps documentation and agent instructions consistent, and the error costs a wrong guess one extra call.
+- The top-level `run` means linting with the configuration. A future ad-hoc pattern mode, like `ast-grep run`, belongs under `golyze rule`.
+- Linting is not the bare binary's default, as it is in Oxlint and ESLint. A mistyped subcommand would turn into a package lookup, and Ruff deprecated its bare `ruff <path>` form in 2024, once it had several subcommands.
+
+#### Targets
+
+- `golyze run` takes Go package patterns and file paths. With no arguments, it lints `./...`.
+- For a file, golyze loads and type-checks the file's whole package and reports diagnostics for that file only.
+  - golangci-lint, staticcheck, and `go vet` load a lone file as a package of its own, so symbols from the package's other files are reported as undefined (golangci-lint issue #1574). An agent passes exactly that: the edited file.
+  - ESLint with typescript-eslint and `oxlint --type-aware` behave the same way: given one file, they resolve types across the project and report diagnostics for that file only (checked locally).
+  - Problems that an edit causes elsewhere, such as a broken caller in another package, are not shown. `golyze run --changed` reports them.
+- A named file that is ignored, generated, excluded from the build, part of a Go rule under `.golyze/rules`, or not a Go file produces no output and exit code 0, so a hook can pass every edited file. A path that does not exist, or a pattern that matches no packages, is a usage error.
+  - A named file that go cannot load from the current module, such as one of a nested module, is a usage error.
+  - Type and syntax errors elsewhere in a named file's package are reported too. The package's analyzers are skipped, so hiding them would make the file look clean.
+- Each file uses its nearest configuration, as described under [Lookup](#lookup).
+
+#### Exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | No `error` diagnostics. `warn` and `shadow` diagnostics do not fail the run, except `warn` with `--deny-warnings`. |
+| 1 | `error` diagnostics (with `--deny-warnings`, `warn` ones too), including syntax and type errors in the linted code |
+| 2 | Usage or configuration error: an unknown flag, an unknown rule ID, an unknown key |
+| 3 | golyze could not analyze: `go list` failed, or golyze itself failed |
+
+- `--deny-warnings` makes warnings fail, as in Oxlint ([#99](https://github.com/golyze/golyze/issues/99)). `warn` stays a level for introducing a rule gradually.
+- Syntax and type errors in the linted code are problems in the code that the agent fixes, so they are exit code 1. golyze reports them first and states which analysis was skipped. staticcheck also reports compile errors as diagnostics; golangci-lint uses a separate code (7).
+- No flag changes what an exit code means. golangci-lint's `--issues-exit-code` can make "diagnostics found" indistinguishable from "the linter failed".
+
+#### Fixes
+
+- `--fix` applies safe fixes. `--fix-suggestions` also applies fixes that may change behavior. There is no third level for dangerous fixes. Which fixes are safe is decided per rule, and `golyze.yaml` can change it ([#81](https://github.com/golyze/golyze/issues/81)).
+  - A built-in rule's fixes are suggestions unless a list in golyze names them as safe. A rule joins the list when its fixes change nothing a program does, error texts included, and delete no comments. The first list is `nlreturn`, `wsl`, `wsl_v5`, `whitespace` without its two options that delete comments, and the `modernize` rules that `go fix` runs by default.
+  - A Go rule's fixes are suggestions. The key `fix` of a rule's value says `safe` or `suggestion`, and is an error for a rule that offers no fixes. Which built-in rules offer some is a table in the code, which a test compares with the source of the analyzers.
+- Of fixes whose edits overlap or touch, one is applied, and the others are left for the next pass. Two insertions at one place are not joined, since the right order is not known. The same edit from two fixes is made once.
+- `--diff` prints the changes instead of writing them. It combines with either. Stdout holds only the diff, for `git apply -p1`, so the lines that `--changed` adds go to stderr. The exit code is that of a run without the flags.
+- Applied fixes are reported one per line, separately from the remaining diagnostics. Otherwise an agent that writes an import and its use in separate edits does not see that the lint between the two edits removed the import.
+- The exit code reflects the remaining diagnostics: 0 when everything was fixed, as in Ruff.
+- Fixes with placeholders (rustc's `HasPlaceholders`) are never applied. They are shown as hints.
+
+#### Output
+
+- `--format text|agent|json`. An explicit `--format` always wins.
+- When golyze detects an agent, the default format is `agent`. Detection reads the same environment variables as Oxlint (`CLAUDECODE`, `AI_AGENT`, `CODEX_SANDBOX`, and others; Oxlint mirrors the `std-env` package, which Vitest uses for the same purpose).
+- golyze does not switch formats in CI. Oxlint switches to GitHub annotations under `GITHUB_ACTIONS`, but the same command should print the same output locally and in CI. For annotations on a pull request, a workflow can register a problem matcher, which reads the `text` format.
+- `agent` prints one line per diagnostic, with the location, rule ID, message, and `hint`. Applied fixes get their own lines. There are no source excerpts, and no summary except with `--changed` or when the [baseline](#baseline) hides findings: `0 findings (2949 in the baseline not shown)`. Past the cap, one line gives the number of remaining diagnostics and how to narrow the run.
+- Only `agent` has a cap by default (20, provisional). `--max-diagnostics N` changes it, and `0` removes it. Other formats are not thinned: golangci-lint's default thinning (50 per linter, 3 identical) is a setting migrating users have to turn off.
+- Diagnostics go to stdout. Progress and errors go to stderr. Color is used only on a terminal, and `NO_COLOR` is respected.
+
+#### Changed files
+
+- `--changed[=REV]` lints the whole module before and after the change, with the current configurations, and reports the findings that the change added ([#59](https://github.com/golyze/golyze/issues/59)). They can be in files the change did not touch. Without `REV`, the base is the merge base with the remote's default branch.
+  - Targets narrow only what is reported. Both sides are still linted whole, so code that moved into the targets is not taken for new.
+  - A finding was there before when, in this order, the same rule and message are left in the same declaration, on the line that the diff maps it to or on one with the same source text; the same rule reported on that line; the same rule and message are left in the same file, renames followed; or the same rule, message and source text are left elsewhere. Numbers in messages are ignored.
+  - The state before the change is a copy of the repository in the cache: git writes its files at the base there, with an index of its own, and golyze adds the files of the working tree that git ignores and the current run read, such as generated code. An overlay over the working tree would avoid the copy, but Go rules and analyzers open files themselves and would read the current ones, and the one that `migrate` uses (`engine.Options.Overlay`) only takes files whose comments changed.
+  - The copy keeps each file's absolute path below its own root. Modules outside the repository, such as `replace ../lib`, are linked next to it. A `go.work` outside the repository or ignored by git is copied instead, because the go command adds checksums next to it, and names only modules that the base has.
+  - An ignored `vendor` directory is left out, and modules come from the module cache: it holds only the packages that the current code imports.
+  - Submodules are taken from the working tree, so an issue caused by moving a submodule to another commit is not reported as new.
+  - Ignored files of a package or module that the change moved are put where it was, with the package name it had. Their imports stay as they are, so a generated file that imports a moved package by its new path does not type-check there. git's renames of Go files and `go.mod` tell what moved. A package does not count as moved when Go files are left in the old directory, when others were in the new one before, or when git has no Go file of it. Of several packages that became one, only one gets the ignored files back. In these cases old issues can count as new.
+  - The configurations are read as they are now. A file at the base has the `golyze.yaml` that is nearest to its place in the working tree, and `overrides` and `ignores` see it at that place. A package that moved counts as being where most of its Go files went, and one that git does not take for moved as having gone with its directory, when nothing is left of that and the new one has a package at the same place. `go.mod` counts as being where the module is. A file that moved without its package counts as being in the old directory, so an issue that the new directory's configuration turns on in it can count as new.
+  - The current module is linted, and the modules of the workspace that the targets are in. An issue in code that came from another module counts as new. Above the modules of a workspace, golyze needs a target as it does without the flag, and lints all of them.
+  - git's hooks and the user's index stay out of it, and golyze writes nothing to the repository. The one exception is a partial clone, where git fetches the missing files of the base as it does for any command. Filters that the user configured, such as git-crypt's, do run, as in a checkout: without them the files would not be the ones that were linted before. Files in Git LFS are left as pointers.
+  - A second golyze process lints the copy, because linters look at the working directory and keep state for the whole process. Its results are cached like any other.
+  - Added `//golyze:ignore` and `//golyze:ignore-file` comments are listed. One of another tool hides nothing, so an added one is a finding of `golyze/foreign-suppression` instead. Its message follows the findings under the comment, so it is matched by the comment, as the listed ones are: much as findings, so that a comment that moved with its code is not new. One on a line of its own has to stand above the same line. Listing one does not fail the run, which would also block justified ones and need a way to approve them. They fail the run only where `golyze/new-suppression` is on and they are not approved.
+  - Each added or edited Go file that the build leaves out is named. `go list` says which of the files in the changed directories those are, so a directory with no other file is covered.
+  - A package that did not type-check before the change is named, and none of its findings are reported: golyze runs no analyzer on such a package, so fixing it would make every old finding look new. A package that imports one that did not parse is treated the same way. Findings that the change added to the files of such a package are missed, except those of `golyze/foreign-suppression`, which needs no types: they are compared unless the package itself did not parse. This also happens when ignored files of the current tree, such as generated code, do not fit the old code.
+  - The last line counts the existing findings that are not shown, also in the `agent` format.
+  - The `json` format carries the same: the added findings in `Issues`, and the reference, the number of existing findings, the added suppressions, the files and the packages beside them.
+- There is no line-level filtering like golangci-lint's `--new-from-rev` family.
+  - Issues against it include an unknown revision not being fatal (#3320), misbehavior after code removal (#4622), moved files (#4349), and requests for a baseline file (#3356). Line filtering stands in for a baseline, and golyze has one.
+  - Line filtering also hides diagnostics that an edit causes on other lines.
+- There is no `--staged`. A pre-commit hook can pass the files.
+
+#### Explicit configuration
+
+- `--config <file>` uses that file for every linted file. Nested `golyze.yaml` files are not read. Its `extends` is read as usual.
+- Paths in it stay relative to its own directory. Oxlint does the same. ESLint and Ruff resolve paths from the current directory under `--config` (checked locally), which gives one file two meanings depending on where golyze runs. A configuration passed with `--config` therefore sits at the repository root, for example `golyze.ci.yaml`.
+- A separate CI configuration is optional. Weakening changes to `golyze.yaml` are already reported as diagnostics. A CI configuration that extends the repository's `golyze.yaml` weakens along with it, so it has to be self-contained.
+- A monorepo keeps an independent `golyze.yaml` per module and runs golyze per module from its task runner.
+
+#### Instructions for agents
+
+- `golyze skill list` and `golyze skill get <name>` print usage instructions in the Agent Skills format. The text is embedded in the binary, so it always matches the installed version.
+  - The prototype ships one skill. It covers running golyze, the fix levels, reading `agent` output, `golyze explain`, writing suppressions, and asking the user before running `golyze approve` for a new suppression or a weaker configuration.
+  - Skills for writing rules and for migration come with those features.
+- `golyze init` writes a stub `SKILL.md` to `.claude/skills/golyze/` (Claude Code) and `.agents/skills/golyze/` (Codex, Cursor, Gemini CLI, and others). It also adds one line to AGENTS.md for agents without skill support.
+  - The stub does not change between releases. It tells the agent to run `golyze skill get`. agent-browser uses the same pattern to avoid version drift.
+  - Playwright and Prisma copy full skills into the repository and warn when the copies go stale.
+- There is no MCP server.
+  - Every agent that edits Go code has a shell, and can be told to run golyze there. In 500 Go repositories, 144 mention linting in their instructions for agents, and one lints from an agent hook.
+  - A skill costs only its name and description until it is used. An MCP server's tool schemas are paid for in every turn.
+  - Playwright recommends its CLI with skills over its MCP server for coding agents for this reason, and GitHub's gh-aw moved from Playwright's MCP server to the CLI.
+
+#### Other behavior
+
+- `golyze migrate golangci-lint` leaves `.golangci.yml` untouched and writes a new `golyze.yaml`. golangci-lint's `migrate` keeps the original as a `.bck` file and overwrites it.
+- `golyze migrate` and `golyze migrate golangci-lint` share a name because both bring an older configuration up to the installed golyze. Biome splits `migrate` and `migrate eslint` the same way.
+- `init` and `migrate golangci-lint` ask no questions. They list the files they wrote, and stop without overwriting when a file already exists. An agent can run them, and a rerun gives the same result. `migrate golangci-lint --dry-run` writes nothing, so it also works next to a `golyze.yaml`.
+
+## Alternatives considered
+
+| Option | Why it was not chosen |
+|---|---|
+| Improve golangci-lint | It requires changing the design of the loading mode and the cache key, which is a large change. A proposal to upstream can be considered separately, with the prototype results in hand. |
+| Write the core in Rust | Decided against on 2026-12-22. The Go core meets the developer-machine target on 4 CPUs (0.743 of guff's time in geometric mean, no repository above 1.0). Most of the remaining time is in the analyzers, which a Rust core would still run in Go or replace with ports whose output can differ. Rust would also need a type checker of its own, which can diverge from go/types and has to follow every new language feature. |
+| No type information (ast-grep, tree-sitter based) | It cannot handle type-aware rules and does not meet the goals. |
+| Partial custom type inference (Biome, Semgrep style) | Unlike TypeScript, Go's type check is cheap, so there is no reason to give up a full type check. |
+| Run Go rules in a Go-subset VM (ruleguard's quasigo approach) | It needs no build, but the packages that can be imported and the language features are limited. |
+| Go `plugin` (.so) | It cannot be loaded unless the Go version and dependencies match the build exactly. |
+| Declare plugins in `golyze.yaml` (`plugins: [module@version]`), as golangci-lint's `.custom-gcl.yml` does | Versions would live in a golyze-specific format that dependency bots do not update, and third-party analyzers would take a different path from the repository's own Go rules. A Go module under `.golyze/rules/` covers both. |
+| Ask for trust before running Go rules (`golyze trust`) | See [Running repository code](#running-repository-code). |
+
+## Not planned for now
+
+These were considered and left out on 2026-12-22 and 23. Each has a condition for looking at it again.
+
+| Left out | Why | Look again when |
+|---|---|---|
+| A daemon that keeps type information in memory | A run without changes takes 0.02 seconds, and the targets are met without it | the time targets become hard to keep |
+| `golyze hook`, for agent hooks | One of 500 Go repositories lints from an agent hook. Whoever wants one can register `golyze run --changed` | agents that run golyze when told to turn out not to do it |
+| `github` output | A problem matcher turns the `text` format into annotations. It shows `warn` findings as errors | someone needs the difference |
+| `sarif` output | No one has asked for it | someone does |
+| Several `builds` in one run | Separate runs with `GOFLAGS` or `GOOS` work | separate runs cause a reported problem |
+| Sharing state between the packages a Go rule sees | Packages are checked in parallel and come from the cache, so a rule cannot rely on it. Facts do this | — |
+| A process of its own for Go rules, a cache per rule, and a check of their speed on pull requests | The first two speed up editing a rule, which has no target | a team that edits Go rules often reports the wait as a problem |
+| Fewer cases where golyze asks `go list` instead of its own lister | The results are right, only slower. A go line below 1.17 occurs in 2 of 655 repositories | such a repository reports the time as a problem |
+| An own IR layer for staticcheck's checks | It could save up to 24% of a cold run, but is large and may change findings. The targets are met without it | the cold targets are no longer met |
+
+## Open questions and risks
+
+- **staticcheck's IR:** The 55 default checks on it, with its builder, remain 15% of dev-cold CPU time and 9% of wall time in the prototype. What is left is the IR of the package's own function bodies, which every one of those checks reads, and the nilness and purity facts. Going further means either a maintained fork of staticcheck's IR package (18,500 lines), which the measurements put at a few percent at most, or an own IR or dataflow layer under all 55 checks, which rewrites staticcheck's analyses and leaves upstream's test data and the corpus as the only check that the output stays the same (see [the performance log](performance-log.md#the-checks-on-the-ir)).
+- **Own package lister and cgo on dev-cold:** Settled for the lister: golyze lists packages in process (see Package resolution). On the Linux runners, dev-cold against guff is 0.743 in geometric mean on 4 CPUs (no repository above 1.0) and 0.847 on 2 CPUs (opentelemetry-go and ebiten above 1.0 on AMD EPYC 7763); see the improvement log in [the performance log](performance-log.md). cgo: go-sqlite3 waits on `go list -compiled` for cgo's output, started beside the listing from a scan for `import "C"`; guff fakes `import "C"`, which golyze rejected because it lost C constants' values.
+- **Relation to guff:** It is a prior implementation in the same direction. Both are GPL-3.0-only, but golyze takes only ideas and measurements from guff and none of its code.
+- **Declaration positions and the cache:** Settled in the prototype: the public API hash leaves out positions, and an entry whose issues point outside its own package is not written (see [What the prototype does](#what-the-prototype-does)). Facts that hold positions of another package would still go stale; none of the analyzers measured so far keeps one.
+- **Work-in-progress code:** When handling a package with a type error, either continue while tolerating errors, as SonarQube does, or skip that package.
+- **Configuration:** See [Configuration](#configuration) for what is decided. Still open:
+  - Preset contents grow when golyze is upgraded, which can fail CI right after an upgrade. Candidates: versioned presets (`golyze:recommended@1`), or adding new rules to presets as `shadow` first.
+  - Whether presets and shared configurations may set `builds`.
+  - Detecting option changes that loosen a rule. Whether a change loosens depends on the rule (raising `max` from 15 to 30 loosens `gocyclo/complexity`).
+  - The final file name.
+- **Suppressions:** See [Suppressions](#suppressions) for what is decided. Still open:
+  - How suppressed diagnostics appear in JSON output.
+- **Baseline:** See [Baseline](#baseline) for what is decided. Still open:
+  - The format of configuration summaries.
+  - How counts combine across several builds.
+  - Which [possible extensions](#possible-extensions) to build, once the prototype shows where the manual steps cost the most.
+- **Custom rules:** See [Custom rules](#custom-rules) for what is decided. Still open:
+  - How pattern rules are shared across repositories. A candidate: a Go module ships them, the rule module requires it, and golyze reads them from there.
+  - The pattern syntax and the form of `where` conditions.
+  - The form of the exported analyzer list.
+  - The format of the record of approved rule contents.
+- **Repository rules for agents:** See [Repository rules next to go.vet files](#repository-rules-next-to-govet-files-2026-12-22) for what was measured. Still open:
+  - How much a gate on changed files reduces violations beyond the one rule measured, and whether it works in CI as well as at the end of an agent's turn.
+  - Whether cleaning up old violations once and then using go.vet works as well, for rules whose violations can be fixed mechanically.
+  - Whether the conventions that keep recurring are worth enforcing. Shadow mode and judging a sample of the findings (see [Measuring a rule](#measuring-a-rule)) are the planned way to decide, rule by rule.
+  - Whether the agent should get a summary of its new findings or the raw checker output. Too few gate firings were measured to tell.
+  - Whether the history signal for premise changes can be computed from the gate's own counts over time: a rule whose new findings start being merged at a steady rate after being rare.
+  - Whether maintainers accept rules an agent wrote.
+- **Command line:** See [Command line](#command-line) for what is decided. Still open:
+  - The shape of the JSON output, and whether golyze writes several formats in one run (golangci-lint can write text to the log and another format to a file at once).
+  - The default cap for the `agent` format (20 is provisional).
+  - An MCP server, if there is demand from clients without a shell.
+- **Distributing facts:** The prototype ships the standard library's facts (about 100KB compressed per build) and types (about 1.8MB) inside the binary, keyed by toolchain, GOOS, GOARCH and `CGO_ENABLED`; they are as trustworthy as the binary. Distributing the facts of other dependency packages is still open, together with how to verify their integrity.
+- **License:** golyze is GPL-3.0-only, because five of the linters it links (depguard, go-header, gosmopolitan, grouper and nonamedreturns) are under GPL-3.0. golangci-lint is GPL-3.0 too, but it stays a reference for behavior, and its code (such as the configuration mapping) is not to be copied. Each linter has its own license, and one that cannot be combined with GPL-3.0-only cannot be built in; a test checks the license of everything golyze links and keeps [the list](third-party-licenses.md) complete.
+- **Formatters:** golangci-lint v2 treats formatters (gofmt, goimports, gci, gofumpt, golines, swaggo) separately from linters. Whether to include them is on hold until someone who migrates from golangci-lint misses them ([#80](https://github.com/golyze/golyze/issues/80)).
+- **Speed of the other linters:** The time targets are for golangci-lint's five default linters. The speed that a user who moved a golangci-lint configuration over as it is will feel depends on the linters it enables, which run as their original implementations. Which of them to port is open.
+- **Effect of how diagnostics are written:** No research was found that compares how the agent's fix rate changes with the wording, the number of diagnostics per run, and the presence of a fix example. Decide while checking with per-rule measurements.
+- **Relation to tests:** golyze is not a substitute for tests. It is used alongside them. In a Meta study, the error rate was lowest when the agent was given the results of both static analysis and tests (0.2%, versus 1.0% with tests alone).
+- **Scope of measurement:** The [benchmark corpus](../bench/README.md) covers repositories from a few packages to kubernetes scale. The numbers under [Background](#background) come from one machine (12-core Apple Silicon, macOS), and those from the lower-bound prototype exclude `*_test.go` and cgo. The status against the Goals comes from GitHub's Linux runners, on 4 CPUs and on 2 of them, with tests included. Windows is not measured.
+
+## Prototype scope
+
+This was the scope of the first prototype. All five parts work, with two differences: it runs golangci-lint's linters rather than a few rules, and Go rules run in golyze's own process rather than in a worker. [The performance log](performance-log.md#status) has the results.
+
+1. **Loading and type checking:** On the measurement target repository (including `*_test.go`, with `CGO_ENABLED=1`), the differential test against go/types passes.
+2. **Execution engine:** Run a few syntax-only rules and a few types-based rules, with one traversal per phase.
+3. **Cache and early cutoff:** Confirm that dependents are not re-analyzed after a one-file change, measuring both a comment added at the end of the file and a line insertion that shifts declaration positions.
+4. **Pattern rules**
+5. **Go worker:** Run one go/analysis analyzer.
+
+The goal times themselves were not a completion condition. The guideline was as follows.
+
+- The loading, type-checking, and cache paths run on all packages, and their time fits within half of the goal times (the rest is for running rules).
+- For the rules implemented, golyze produces the same diagnostics as golangci-lint.
+
+In the comparison, remove golangci-lint's output thinning (`max-issues-per-linter: 0`, `max-same-issues: 0`) and align the handling of `*_test.go`.
+
+## References
+
+- [golangci-lint](https://github.com/golangci/golangci-lint)
+- [guff](https://github.com/dakimura/guff)
+- [Oxlint Type-Aware Linting Alpha](https://oxc.rs/blog/2025-12-08-type-aware-alpha)
+- [gopls analysis driver](https://go.googlesource.com/tools/+/master/gopls/internal/cache/analysis.go)
+- [gopls scalability (scope of invalidation)](https://go.dev/blog/gopls-scalability#invalidation)
+- [go-ruleguard](https://go-ruleguard.github.io/by-example)
+- [ast-grep](https://github.com/ast-grep/ast-grep)
+- [OpenAI: Harness engineering](https://openai.com/index/harness-engineering/)
+- [gopls MCP server](https://go.dev/gopls/features/mcp)
+- [Oxc: Coding agents](https://oxc.rs/docs/guide/usage/coding-agents.html)
+- [ESLint bulk suppressions](https://eslint.org/blog/2025/04/introducing-bulk-suppressions/)
+- [Vitest reporters](https://vitest.dev/guide/reporters)
+- [rustc JSON output](https://doc.rust-lang.org/rustc/json.html)
+- [Claude Code hooks](https://code.claude.com/docs/en/hooks)
+- [Software Engineering at Google, chapter 20 (Tricorder)](https://abseil.io/resources/swe-book/html/ch20.html)
+- [Greptile nitpick suppression](https://www.greptile.com/docs/how-greptile-works/nitpicks)
+- [Meta's Engineering Agent paper (arXiv 2507.18755)](https://arxiv.org/abs/2507.18755)
+- [Dolcetti et al. (arXiv 2412.14841)](https://arxiv.org/abs/2412.14841)
+- [Agent Skills specification](https://agentskills.io/specification)
+- [agent-browser skills](https://github.com/vercel-labs/agent-browser/blob/main/docs/content/docs/skills.mdx)
+- [Playwright CLI](https://github.com/microsoft/playwright-cli)
+- [Ruff: deprecate `ruff <path>` (PR #10169)](https://github.com/astral-sh/ruff/pull/10169)
+- [Rome: rename `rome lint` to `rome check` (issue #644)](https://github.com/rome/tools/issues/644)
+- [golangci-lint: single-file runs report undeclared names (issue #1574)](https://github.com/golangci/golangci-lint/issues/1574)
+- [ImpossibleBench (arXiv 2510.20270)](https://arxiv.org/abs/2510.20270)
+- [gopls: suppressing analysis diagnostics (golang/go#50764)](https://github.com/golang/go/issues/50764)
+- [golangci-lint: `nolint` code frozen ahead of deprecation (issue #6261)](https://github.com/golangci/golangci-lint/issues/6261)
+- [golangci-lint: expiring `nolint` directives declined (issue #6962)](https://github.com/golangci/golangci-lint/issues/6962)
+- [Staticcheck: configuration and `//lint:ignore`](https://staticcheck.dev/docs/configuration/)
+- [Biome: suppressions](https://biomejs.dev/analyzer/suppressions/)
+- [Rust reference: lint expectations](https://doc.rust-lang.org/reference/attributes/diagnostics.html#the-expect-attribute)
+- [RuboCop: source code directives](https://docs.rubocop.org/rubocop/usage/source_code_directives.html)
+- [eslint-plugin-unicorn: expiring-todo-comments](https://github.com/sindresorhus/eslint-plugin-unicorn/blob/main/docs/rules/expiring-todo-comments.md)
+- [TikTok: bulk suppressions in Rush Stack](https://developers.tiktok.com/blog/bulk-suppressions-a-new-eslint-feature-for-large-codebases)
+- [PHPStan: the baseline](https://phpstan.org/user-guide/baseline)
+- [detekt: baseline](https://detekt.dev/docs/introduction/baseline/)
+- [GitHub: about code owners](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/about-code-owners)
+- [GitHub community: `merge=union` in pull requests (discussion #9288)](https://github.com/orgs/community/discussions/9288)
+- [changesets](https://github.com/changesets/changesets)
+- [golangci-lint: module plugin system](https://golangci-lint.run/docs/plugins/module-plugins/)
+- [golangci-lint: cached issues of an old module plugin version (issue #6826)](https://github.com/golangci/golangci-lint/issues/6826)
+- [go-ruleguard: the DSL at runtime breaks multi-module repos (issue #253)](https://github.com/quasilyte/go-ruleguard/issues/253)
+- [Go: analyzers specified by the workspace (golang/go#82464)](https://github.com/golang/go/issues/82464)
+- [Biome: linter plugins](https://biomejs.dev/linter/plugins/)
+- [Biome: plugin in overrides never runs (issue #12850)](https://github.com/biomejs/biome/issues/12850)
+- [Oxlint: JS plugins](https://oxc.rs/docs/guide/usage/linter/js-plugins.html)
+- [ast-grep: testing rules](https://ast-grep.github.io/guide/test-rule.html)

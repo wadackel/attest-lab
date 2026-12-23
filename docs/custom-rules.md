@@ -1,0 +1,311 @@
+# Custom rules
+
+Rules of your own live in `.golyze/rules/`, next to `golyze.yaml`. Their IDs start with `local/`, and a rule runs only when `golyze.yaml` lists it.
+
+| | Use it for | Needs a build |
+|---|---|---|
+| [Analyzers](#analyzers) | Anything: types, control flow, several files, published analyzers | Yes, done by golyze and cached |
+| [Pattern rules](#pattern-rules) | Banning a call or a simple shape of code | No |
+
+## Analyzers
+
+An analyzer for golyze is a plain [`go/analysis`](https://pkg.go.dev/golang.org/x/tools/go/analysis) analyzer. It needs no golyze package, so the same code also works in other drivers, such as `go vet -vettool` and a golangci-lint plugin.
+
+### Write one
+
+`.golyze/rules/` is a Go module of its own, which keeps the rules' dependencies out of your project:
+
+```sh
+mkdir -p .golyze/rules && cd .golyze/rules
+go mod init example.com/shop/rules
+```
+
+List the analyzers in a variable named `Analyzers`:
+
+```go
+// .golyze/rules/rules.go
+package rules
+
+import (
+	"go/ast"
+
+	"golang.org/x/tools/go/analysis"
+	"golang.org/x/tools/go/types/typeutil"
+)
+
+var Analyzers = []*analysis.Analyzer{Clock}
+
+var Clock = &analysis.Analyzer{
+	Name: "clock",
+	Doc:  "use Clock instead of time.Now",
+	Run: func(pass *analysis.Pass) (any, error) {
+		for _, file := range pass.Files {
+			ast.Inspect(file, func(n ast.Node) bool {
+				call, ok := n.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				if fn := typeutil.StaticCallee(pass.TypesInfo, call); fn != nil && fn.FullName() == "time.Now" {
+					pass.Reportf(call.Pos(), "use Clock instead of time.Now")
+				}
+				return true
+			})
+		}
+		return nil, nil
+	},
+}
+```
+
+Run `go mod tidy` there, and enable the rule in `golyze.yaml`. The ID is `local/` and the analyzer's `Name`:
+
+```yaml
+extends:
+  - golyze:recommended
+
+rules:
+  local/clock: error
+```
+
+```console
+$ golyze run
+token/token.go:13:9: local/clock: use Clock instead of time.Now
+```
+
+- **Tests:** use [`analysistest`](https://pkg.go.dev/golang.org/x/tools/go/analysis/analysistest), as for any analyzer.
+- **Options:** `options` in `golyze.yaml` set the analyzer's flags. An unknown option is an error, and so are [different options in some files](configuration.md#options-per-file).
+- **Facts:** golyze encodes an analyzer's facts with `encoding/gob`, as `go vet` does. A package that imports another reads only what the encoding keeps of its facts: an unexported field is empty there, unless the type has a `GobEncode` method that writes it. A fact that cannot be encoded fails the run, with the analyzer's name.
+- **No state between packages:** do not collect anything in package variables. golyze runs an analyzer on several packages at once, and skips packages whose results are in the cache. Pass what another package needs as a fact.
+
+### Attach a hint
+
+A hint says what to do instead. A pattern rule has a `hint` key for it, and an analyzer can attach one to each diagnostic with golyze's `hint` package:
+
+```sh
+cd .golyze/rules && go get github.com/golyze/golyze/hint
+```
+
+```go
+pass.Report(hint.Attach(analysis.Diagnostic{
+	Pos:     call.Pos(),
+	Message: "do not call time.Now",
+}, "use clock.Now so tests can control time"))
+```
+
+```text
+token/token.go:13:9: local/clock: do not call time.Now (hint: use clock.Now so tests can control time)
+```
+
+The package is optional, and depends only on `golang.org/x/tools/go/analysis`. The analyzer still works in other drivers, which report the same message. They see the hint as a suggested fix without edits, and most do not print it.
+
+### Offer a fix
+
+The fix is the first one in the diagnostic's `SuggestedFixes` that has edits. It is a suggestion: [`golyze run --fix-suggestions`](cli.md#fixes) applies it, and `--fix` does not. When it never changes what the code does, say so in `golyze.yaml`:
+
+```yaml
+rules:
+  local/oldlog: { level: error, fix: safe }
+```
+
+A fix can edit the files of the package that the finding is in.
+
+### Use a published one
+
+Import it in the same module. `go.mod` pins its version, so Dependabot and Renovate can update it:
+
+```go
+// .golyze/rules/rules.go
+package rules
+
+import (
+	"example.com/shop/rules/ctxfirst" // your own
+	"go.uber.org/nilaway"             // published
+	"golang.org/x/tools/go/analysis"
+)
+
+var Analyzers = []*analysis.Analyzer{
+	ctxfirst.Analyzer,
+	nilaway.Analyzer,
+}
+```
+
+### How they run
+
+golyze builds itself once more with your analyzers in it, and again when a rule, a dependency or golyze changes. It keeps [the last ten binaries](cli.md#cache). The analyzers then share golyze's type checking and cache with the built-in rules. If the build fails, golyze prints the compiler's output and exits with code 2.
+
+When the `golyze.yaml` files of a run see different rule modules, golyze builds itself once for each set of modules and runs these builds together. A rule that does not build stops only the runs that lint a file it applies to.
+
+When a rule has not returned from a package after 10 seconds, `golyze run` says so on standard error and keeps waiting. It sets no time limit:
+
+```text
+golyze: local/clock has been running on example.com/shop/token for 10s
+```
+
+`golyze run --changed` also runs the rules on the code before the change. A rule that is slow only there is named with the revision, as in `golyze: at origin/main: local/clock has been running …`.
+
+A rule that looks beyond the package it checks, for example by reading a file or listing what an import declares, makes golyze check more packages again after an edit. `golyze run -v` names the line that causes it.
+
+Building needs the source tree that golyze was built from, so keep the clone where it was.
+
+> [!WARNING]
+> With analyzers enabled, `golyze run`, `golyze baseline record`, `golyze baseline compact` and `golyze config show` build and run Go code from the repository without asking, as `go test` does. So does `golyze migrate golangci-lint` without `--dry-run`, when a `golyze.yaml` in a directory below enables one. `golyze explain` of a Go rule, or of the linter `local`, does so even when no analyzer is enabled, and so does `golyze baseline record --rules` with a `local/` ID that is neither a pattern rule nor an analyzer enabled for the linted files. Pattern rules run no code.
+
+## Pattern rules
+
+A pattern rule is one YAML file. The file name is the rule's ID, here `local/no-time-now`:
+
+```yaml
+# .golyze/rules/no-time-now.yaml
+message: Do not call time.Now.
+hint: Use clock.Now so tests can control time.
+pattern: time.Now()
+examples:
+  invalid: ["func f() { _ = time.Now() }"]
+  valid: ["func f() { _ = time.Unix(0, 0) }"]
+```
+
+`message`, `hint` and `pattern` are required. `golyze rule test` checks the examples, and `golyze rule try` runs a rule on one file while you write it. Both import the standard library packages that the code names. `rule try` checks the file together with its package, so a rule matches in it what it matches in `golyze run`.
+
+When a pattern does not match as you expect, [`golyze rule ast`](cli.md#golyze-rule-ast) shows how Go parses the code, the types golyze sees, and the names to write in `object`:
+
+```sh
+golyze rule ast internal/api/handler.go:42
+```
+
+`golyze run` checks the examples too, so that an edit which stops a rule from matching cannot pass as a clean result:
+
+- It checks each enabled rule whose file changed since its examples last passed, and again after golyze or Go changes. The result is kept in the cache, so `--no-cache` checks every time.
+- An example that does not hold exits with code 2, with the message of `golyze rule test`, and no findings are printed.
+- Only examples that type-check with the standard library alone are checked. One that uses packages of your repository or of a dependency can break without a change to the rule, so only `golyze rule test` checks it.
+- `golyze run` also leaves out an example whose missing import could be either of two standard library packages, such as `template.New`. Write the import to have it checked. `rand` is `crypto/rand` and `json` is `encoding/json` where both have the name used.
+- A rule needs no examples for `golyze run`. `golyze rule test` asks for at least one invalid and one valid one.
+
+### Patterns
+
+A pattern is a snippet of Go with metavariables:
+
+| | Matches |
+|---|---|
+| `$x` | One expression, statement or type. Used twice, both must be the same source text |
+| `$*args` | Any number of arguments or statements |
+| `$_`, `$*_` | The same, without a name |
+
+Four keys take lists of patterns that look around the match:
+
+| Key | The finding is reported only when |
+|---|---|
+| `inside` | Each pattern encloses the match |
+| `not-inside` | No pattern encloses the match |
+| `has` | The match contains at least one of the patterns, at any depth |
+| `not-has` | The match contains none of them |
+
+This rule reports a loop that defers, at the loop:
+
+```yaml
+# .golyze/rules/no-defer-in-loop.yaml
+message: Do not defer in a loop.
+hint: Move the body into a named function.
+pattern: "for $_, $_ := range $_ { $*_ }"
+has: ["defer $_($*_)"]
+examples:
+  invalid: ["func f(fs []*os.File) { for _, f := range fs { if f != nil { defer f.Close() } } }"]
+  valid: ["func f(fs []*os.File) { for _, f := range fs { f.Close() } }"]
+```
+
+- In `has` and `not-has`, a metavariable that `pattern` also uses must be the same source text in both. With `pattern: "func($db *sql.DB) { $*_ }"`, `has: ["$db.Ping()"]` looks for a `Ping` on that parameter only. `inside` and `not-inside` do not tie names to `pattern`.
+- What a match contains is everything below it, function literals included. When `pattern` is several statements, it is those statements, not the rest of their block. A pattern in `has` or `not-has` can match those statements themselves.
+- A `$*_` in a list takes as many elements as it can. `where` is checked on that one binding, so `log.Printf($*_, $e, $*_)` with a condition on `$e` looks at one argument only.
+- `where` can also narrow a metavariable that only `has` uses, but not one that `not-has` uses without `pattern`. `message` takes the metavariables of `pattern`.
+
+### Conditions and options
+
+`where` narrows what a metavariable may match, and `options` lets `golyze.yaml` change the rule without editing it:
+
+```yaml
+# .golyze/rules/no-banned-call.yaml
+options:
+  functions: { type: "[]string", default: [time.Now] }
+message: "Do not call {f}."
+hint: Use clock.Now so tests can control time.
+pattern: $f($*_)
+where:
+  f: { object: { in: $options.functions } }
+examples:
+  invalid: ["func f() { _ = time.Now() }"]
+  valid: ["func f() { _ = time.Unix(0, 0) }"]
+```
+
+| Condition | Holds when |
+|---|---|
+| `type: T` | The expression has type `T` |
+| `implements: I` | Its type implements the interface `I` |
+| `assignable-to: T` | It can be assigned to `T` |
+| `object: { in: [...] }` | It refers to one of the named functions, methods, types or variables, such as `time.Now` or `(net/http.Client).Do` |
+| `text: REGEXP` | Its source text matches |
+| `not: {...}` | The condition inside does not hold |
+
+An option's type is `string`, `int`, `bool` or `[]string`.
+
+Fixes in pattern rules are *(planned)*.
+
+## Premises
+
+A rule can become wrong when something it relies on changes: a rule against closures that capture loop variables reports only false positives once a module's `go` line reaches 1.22. A rule declares what it depends on under `premise`, and golyze proposes removing it where that no longer holds.
+
+A pattern rule declares it in its file:
+
+```yaml
+# .golyze/rules/no-loop-capture.yaml
+message: This closure captures the loop variable.
+hint: Pass it as an argument.
+pattern: "for $i := range $_ { go func() { $*_ }() }"
+has: ["$i"]
+premise:
+  go: "<1.22"
+```
+
+A Go rule, a published one too, declares it in `golyze.yaml` next to the level:
+
+```yaml
+rules:
+  local/pooled:
+    level: error
+    premise:
+      require:
+        golang.org/x/sync: ">=v0.5.0 <v1.0.0"
+        github.com/pkg/errors: # any version
+```
+
+- **`go`** is compared with the `go` line of the module's `go.mod`, as precisely as it is written: `<=1.21` holds for `go 1.21.5`. A `go.mod` without the line counts as 1.16, as the go command reads it.
+- **`require`** maps a module that `go.mod` has to require to a range of versions, or to nothing for any version. A version starts with `v` as in `go.mod`, versions are in semantic version order, and a line marked `// indirect` counts.
+- A range is one or more of `<`, `<=`, `>`, `>=` and `=`, each with a version, separated by spaces. Everything under `premise` has to hold.
+
+The version is the one on the `require` line of the `go.mod` of the module that the linted file is in. A `replace` to another version, and a workspace that selects a newer one, are not seen.
+
+While the premise holds, the rule works as usual. In a module where it does not, the rule reports nothing, and `golyze run` says so on standard error, one line for each rule and module, or for each failing part where configurations of the module give the rule different premises:
+
+```text
+local/no-loop-capture is no longer needed: it applies to go <1.22, and go.mod has 1.24. Remove it from golyze.yaml:6
+```
+
+The line names every entry to remove: the one under `rules` and the overrides that turn the rule on. It says only that the rule is not needed in this module when removing them may not be safe: the rule is set in a file that the configuration extends or one above the module, the entry replaces one of an extended file, or another module keeps the premise, one of the run or one nested below the `golyze.yaml`. A module that is neither, such as one beside it whose configuration extends this file by path, is not looked at, and neither is one under `vendor`, `testdata` or a directory whose name starts with `.` or `_`:
+
+```text
+local/pooled is not needed in this module: it applies to golang.org/x/sync >=v0.5.0 <v1.0.0, and api/go.mod does not require it (set in golyze.yaml:3)
+```
+
+The line does not change the exit code. The `json` format has the same in `NotNeeded`, and [`golyze config show`](cli.md#golyze-config-show) prints the premise of each rule.
+
+A premise is for the repository's own rules. It is an error on a built-in rule, under `overrides`, which do not change it, and in `golyze.yaml` for a pattern rule that declares one itself. Like [options](configuration.md#order), it is part of the value: a later entry for the rule, in a file that extends this one, replaces it.
+
+## Sharing rules in a monorepo
+
+Rules belong to the `golyze.yaml` next to them. A configuration that extends another one by path gets its rules too:
+
+```yaml
+extends:
+  - ../../golyze.yaml
+```
+
+Two rules with the same ID are an error, so a module cannot replace a shared rule by accident.
+
+See [Custom rules in the design doc](design.md#custom-rules) for the reasoning and the open questions.

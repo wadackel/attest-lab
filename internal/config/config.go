@@ -1,0 +1,576 @@
+// Package config reads golyze.yaml.
+package config
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"sort"
+	"strings"
+
+	"gopkg.in/yaml.v3"
+
+	"github.com/golyze/golyze/internal/premise"
+)
+
+// Level of a rule.
+type Level int
+
+const (
+	Off Level = iota
+	Shadow
+	Warn
+	Error
+)
+
+func (l Level) String() string {
+	return [...]string{"off", "shadow", "warn", "error"}[l]
+}
+
+func parseLevel(s string) (Level, error) {
+	switch s {
+	case "off":
+		return Off, nil
+	case "shadow":
+		return Shadow, nil
+	case "warn":
+		return Warn, nil
+	case "error":
+		return Error, nil
+	}
+	return Off, fmt.Errorf("unknown level %q (want off, shadow, warn or error)", s)
+}
+
+// Rule is the value of one rule.
+type Rule struct {
+	Level   Level
+	Options map[string]any
+	// Fix says whether the fixes of the rule are safe: FixSafe, FixSuggestion,
+	// or "" for the default of the rule.
+	Fix string
+	// Premise is what the rule depends on, or nil; only an entry under
+	// `rules` has one.
+	Premise *premise.Premise
+	// Source is the file or preset that set the value.
+	Source string
+	// Line is the line of the rule's entry in Source; 0 for a preset.
+	Line int
+	// Replaces: the entry replaces one of a file that this one extends, which
+	// would apply again without it.
+	Replaces *Rule
+}
+
+// replacing returns r with prev at the end of what it replaces: removing r
+// and those brings prev back.
+func (r Rule) replacing(prev Rule) Rule {
+	if r.Replaces != nil {
+		prev = r.Replaces.replacing(prev)
+	}
+	r.Replaces = &prev
+	return r
+}
+
+// The values of `fix`.
+const (
+	FixSafe       = "safe"
+	FixSuggestion = "suggestion"
+)
+
+type ruleValue struct {
+	Level   string         `yaml:"level"`
+	Options map[string]any `yaml:"options"`
+	// A node, which tells an empty value from no value.
+	Fix     yaml.Node `yaml:"fix"`
+	Premise yaml.Node `yaml:"premise"`
+}
+
+func (r *ruleValue) UnmarshalYAML(n *yaml.Node) error {
+	if n.Kind == yaml.ScalarNode {
+		r.Level = n.Value
+		return nil
+	}
+	type plain ruleValue
+	var p plain
+	if err := decodeStrict(n, &p); err != nil {
+		return err
+	}
+	// decodeStrict writes the value out again, which loses the lines that a
+	// mistake in the premise is reported at.
+	if e, ok := mapping(n)["premise"]; ok {
+		p.Premise = *e.value
+	}
+	*r = ruleValue(p)
+	return nil
+}
+
+type file struct {
+	Extends   []string             `yaml:"extends"`
+	Rules     map[string]ruleValue `yaml:"rules"`
+	Overrides []struct {
+		Files []string             `yaml:"files"`
+		Rules map[string]ruleValue `yaml:"rules"`
+	} `yaml:"overrides"`
+	Ignores []string `yaml:"ignores"`
+	Builds  map[string]struct {
+		Tags []string `yaml:"tags"`
+	} `yaml:"builds"`
+}
+
+// Override applies rules to the files its globs match.
+type Override struct {
+	Files []Glob
+	Rules map[string]Rule
+	// dir is the directory of the file it is written in, which its globs are
+	// relative to.
+	dir string
+}
+
+// Config is a resolved configuration.
+type Config struct {
+	Path      string // the file read, "" for the built-in default
+	Dir       string // the directory of Path
+	Rules     map[string]Rule
+	Overrides []Override
+	Ignores   []Glob
+	Tags      []string
+	// ignoresDir is Override.dir of Ignores.
+	ignoresDir string
+	// place is that of the Lookup the configuration is from.
+	place Place
+	// RuleDirs are the .golyze/rules directories whose rules are visible,
+	// nearest configuration first.
+	RuleDirs []string
+	// Files lists every configuration file read, extended ones included.
+	Files []string
+	// Unsaved is the content of Path when it came from Parse. The file can hold
+	// something else or not exist.
+	Unsaved []byte
+}
+
+// Presets maps a preset name to rule IDs; it is filled in by the caller,
+// which knows the linters.
+type Presets func(name string) (map[string]Rule, error)
+
+// source is what configuration files are read from.
+type source struct {
+	presets  Presets
+	readFile func(path string) ([]byte, error)
+}
+
+// Load reads a configuration file and everything it extends.
+func Load(path string, presets Presets) (*Config, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return nil, err
+	}
+	return load(abs, source{presets, os.ReadFile}, nil)
+}
+
+// Parse is Load for content that is not written to path yet.
+func Parse(path string, data []byte, presets Presets) (*Config, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return nil, err
+	}
+	c, err := parse(abs, data, source{presets, os.ReadFile}, []string{abs})
+	if err != nil {
+		return nil, err
+	}
+	c.Unsaved = data
+	return c, nil
+}
+
+// Default is the configuration used when no file exists.
+func Default(dir string, presets Presets) (*Config, error) {
+	rules, err := presets("golyze:recommended")
+	if err != nil {
+		return nil, err
+	}
+	return &Config{Dir: dir, Rules: rules}, nil
+}
+
+func load(path string, from source, stack []string) (*Config, error) {
+	if slices.Contains(stack, path) {
+		return nil, fmt.Errorf("%s: extends itself through %s", path, strings.Join(stack, " -> "))
+	}
+	stack = append(stack, path)
+	data, err := from.readFile(path)
+	if err != nil {
+		return nil, err
+	}
+	return parse(path, data, from, stack)
+}
+
+// parse reads the content of the file at path, the last of stack.
+func parse(path string, data []byte, from source, stack []string) (*Config, error) {
+	var f file
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	if err := dec.Decode(&f); err != nil && !errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("%s: %v", path, err)
+	}
+	lines, err := readLines(data)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %v", path, err)
+	}
+	dir := filepath.Dir(path)
+	c := &Config{Path: path, Dir: dir, Rules: map[string]Rule{}, Files: []string{path}}
+	for _, e := range f.Extends {
+		var base *Config
+		switch {
+		case strings.HasPrefix(e, "golyze:"):
+			rules, err := from.presets(e)
+			if err != nil {
+				return nil, fmt.Errorf("%s: extends: %v", path, err)
+			}
+			base = &Config{Rules: rules}
+		case strings.HasPrefix(e, "./") || strings.HasPrefix(e, "../") || filepath.IsAbs(e):
+			p := e
+			if !filepath.IsAbs(p) {
+				p = filepath.Join(dir, p)
+			}
+			if base, err = load(p, from, stack); err != nil {
+				return nil, err
+			}
+		default:
+			return nil, fmt.Errorf("%s: extends %q: shared configurations from modules are not supported by the prototype", path, e)
+		}
+		for id, r := range base.Rules {
+			// Of two files of extends that set a rule, the first applies again
+			// without the second.
+			if prev, ok := c.Rules[id]; ok && !strings.HasPrefix(prev.Source, "golyze:") {
+				r = r.replacing(prev)
+			}
+			c.Rules[id] = r
+		}
+		c.Overrides = append(c.Overrides, base.Overrides...)
+		if base.Ignores != nil {
+			c.Ignores, c.ignoresDir = base.Ignores, base.ignoresDir
+		}
+		if base.Tags != nil {
+			c.Tags = base.Tags
+		}
+		c.RuleDirs = append(c.RuleDirs, base.RuleDirs...)
+		c.Files = append(c.Files, base.Files...)
+	}
+	rules, err := convertRules(f.Rules, path, lines.rules, false)
+	if err != nil {
+		return nil, err
+	}
+	for id, r := range rules {
+		base, ok := c.Rules[id]
+		if ok && !strings.HasPrefix(base.Source, "golyze:") {
+			r = r.replacing(base)
+		}
+		c.Rules[id] = r
+	}
+	for i, o := range f.Overrides {
+		if len(o.Files) == 0 {
+			return nil, fmt.Errorf("%s: overrides[%d]: files is required", path, i)
+		}
+		globs, err := compileGlobs(o.Files, path, nil)
+		if err != nil {
+			return nil, fmt.Errorf("%s: overrides[%d]: %v", path, i, err)
+		}
+		var at map[string]int
+		if i < len(lines.overrides) {
+			at = lines.overrides[i]
+		}
+		rules, err := convertRules(o.Rules, path, at, true)
+		if err != nil {
+			return nil, err
+		}
+		c.Overrides = append(c.Overrides, Override{Files: globs, Rules: rules, dir: dir})
+	}
+	if f.Ignores != nil {
+		if c.Ignores, err = compileGlobs(f.Ignores, path, lines.ignores); err != nil {
+			return nil, fmt.Errorf("%s: ignores: %v", path, err)
+		}
+		c.ignoresDir = dir
+	}
+	if len(f.Builds) > 1 {
+		return nil, fmt.Errorf("%s: builds: the prototype supports one build", path)
+	}
+	for _, b := range f.Builds {
+		c.Tags = b.Tags
+	}
+	rd := RuleDir(path)
+	if fi, err := os.Stat(rd); err == nil && fi.IsDir() {
+		c.RuleDirs = append([]string{rd}, c.RuleDirs...)
+	}
+	return c, nil
+}
+
+// RuleDir is where the rules next to a configuration file are.
+func RuleDir(path string) string { return filepath.Join(filepath.Dir(path), ".golyze", "rules") }
+
+func convertRules(in map[string]ruleValue, path string, lines map[string]int, override bool) (map[string]Rule, error) {
+	out := make(map[string]Rule, len(in))
+	for id, v := range in {
+		lvl, err := parseLevel(v.Level)
+		if err != nil {
+			return nil, fmt.Errorf("%s: rules: %s: %v", path, id, err)
+		}
+		if fix := v.Fix; !fix.IsZero() && fix.Value != FixSafe && fix.Value != FixSuggestion {
+			return nil, fmt.Errorf("%s: rules: %s: unknown fix %q (want %s or %s)", path, id, fix.Value, FixSafe, FixSuggestion)
+		}
+		pr, err := premise.Parse(&v.Premise)
+		if err == nil && pr != nil && override {
+			return nil, fmt.Errorf("%s:%d: rules: %s: premise is allowed under rules only, not in overrides", path, v.Premise.Line, id)
+		}
+		var wrong *premise.Error
+		if errors.As(err, &wrong) {
+			return nil, fmt.Errorf("%s:%d: rules: %s: %v", path, wrong.Line, id, err)
+		}
+		out[id] = Rule{Level: lvl, Options: v.Options, Fix: v.Fix.Value, Premise: pr, Source: path, Line: lines[id]}
+	}
+	return out, nil
+}
+
+func decodeStrict(n *yaml.Node, v any) error {
+	data, err := yaml.Marshal(n)
+	if err != nil {
+		return err
+	}
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	return dec.Decode(v)
+}
+
+// LevelFor returns the level of a rule in a file, overrides applied.
+func (c *Config) LevelFor(id, file string) Level {
+	r, _ := c.RuleFor(id, file)
+	return r.Level
+}
+
+// RuleFor returns the entry that decides a rule's level in a file, and the
+// override it is in, or nil when no override applies.
+func (c *Config) RuleFor(id, file string) (Rule, *Override) {
+	rule := c.Rules[id]
+	if len(c.Overrides) == 0 {
+		return rule, nil
+	}
+	var by *Override
+	at := seenFrom{file: c.placed(file)}
+	for i := range c.Overrides {
+		o := &c.Overrides[i]
+		if r, ok := o.Rules[id]; ok && MatchAny(o.Files, at.dir(o.dir)) {
+			rule, by = r, o
+		}
+	}
+	return rule, by
+}
+
+// seenFrom is a file whose path relative to a directory is asked for again and
+// again, mostly the same one: the overrides of one configuration are written
+// in few files.
+type seenFrom struct {
+	file, from, rel string
+}
+
+func (s *seenFrom) dir(dir string) string {
+	if s.rel == "" || s.from != dir {
+		s.from, s.rel = dir, relTo(dir, s.file)
+	}
+	return s.rel
+}
+
+func relTo(dir, file string) string {
+	if dir != "" {
+		if r, err := filepath.Rel(dir, file); err == nil {
+			file = r
+		}
+	}
+	return filepath.ToSlash(file)
+}
+
+// Matching lists, by index in Overrides, the overrides that apply to a file.
+func (c *Config) Matching(file string) []int {
+	var out []int
+	at := seenFrom{file: c.placed(file)}
+	for i, o := range c.Overrides {
+		if MatchAny(o.Files, at.dir(o.dir)) {
+			out = append(out, i)
+		}
+	}
+	return out
+}
+
+// LevelIn returns the level of a rule in a file that these overrides apply to.
+func (c *Config) LevelIn(id string, overrides []int) Level {
+	rule := c.Rules[id]
+	for _, i := range overrides {
+		if r, ok := c.Overrides[i].Rules[id]; ok {
+			rule = r
+		}
+	}
+	return rule.Level
+}
+
+// OptionsIn returns the entry whose options a rule runs with in a file that
+// these overrides apply to, and the override it is in: the last entry that
+// does not turn the rule off. It is false when there is none.
+func (c *Config) OptionsIn(id string, overrides []int) (Rule, *Override, bool) {
+	rule := c.Rules[id]
+	var by *Override
+	for _, i := range overrides {
+		if r := c.Overrides[i].Rules[id]; r.Level != Off {
+			rule, by = r, &c.Overrides[i]
+		}
+	}
+	return rule, by, rule.Level != Off
+}
+
+// IgnoredBy returns the glob of ignores that drops the diagnostics in file.
+func (c *Config) IgnoredBy(file string) (Glob, bool) {
+	if !c.Ignored(file) {
+		return Glob{}, false
+	}
+	rel := relTo(c.ignoresDir, c.placed(file))
+	var by Glob
+	for _, g := range c.Ignores {
+		if !g.Negate && g.re.MatchString(rel) {
+			by = g
+		}
+	}
+	return by, true
+}
+
+// Ignored reports whether diagnostics in file are dropped.
+func (c *Config) Ignored(file string) bool {
+	return len(c.Ignores) > 0 && MatchAny(c.Ignores, relTo(c.ignoresDir, c.placed(file)))
+}
+
+// TestFiles is the glob that, in `ignores`, also keeps test files from being
+// loaded.
+const TestFiles = "**/*_test.go"
+
+// IgnoresTests reports whether `ignores` has the glob TestFiles. Another one
+// that covers every test file, such as **/*test**, only drops what is reported
+// in them: without the tests, unused would report what only they use.
+func (c *Config) IgnoresTests() bool {
+	for _, g := range slices.Backward(c.Ignores) {
+		if g.Negate {
+			return false
+		}
+		if g.Pattern == TestFiles {
+			return true
+		}
+	}
+	return false
+}
+
+// IDs lists, sorted, the rule IDs the configuration names, at any level.
+func (c *Config) IDs() []string {
+	return c.ids(func(Level) bool { return true })
+}
+
+// Enabled lists, sorted, the rule IDs that are not off everywhere.
+func (c *Config) Enabled() []string {
+	return c.ids(func(l Level) bool { return l != Off })
+}
+
+func (c *Config) ids(keep func(Level) bool) []string {
+	set := map[string]bool{}
+	for id, r := range c.Rules {
+		if keep(r.Level) {
+			set[id] = true
+		}
+	}
+	for _, o := range c.Overrides {
+		for id, r := range o.Rules {
+			if keep(r.Level) {
+				set[id] = true
+			}
+		}
+	}
+	out := make([]string, 0, len(set))
+	for id := range set {
+		out = append(out, id)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// Glob is one pattern, negated with a leading "!".
+type Glob struct {
+	Pattern string
+	Negate  bool
+	// Source and Line say where the pattern is written; Line is 0 for a
+	// glob of overrides.
+	Source string
+	Line   int
+	re     *regexp.Regexp
+}
+
+// CompileGlobs reads the globs of a `files` or `ignores` list.
+func CompileGlobs(patterns []string) ([]Glob, error) {
+	return compileGlobs(patterns, "", nil)
+}
+
+func compileGlobs(patterns []string, source string, lines []int) ([]Glob, error) {
+	out := make([]Glob, 0, len(patterns))
+	for i, p := range patterns {
+		g := Glob{Pattern: p, Source: source}
+		if i < len(lines) {
+			g.Line = lines[i]
+		}
+		if strings.HasPrefix(p, "!") {
+			g.Negate, p = true, p[1:]
+		}
+		re, err := globRegexp(p)
+		if err != nil {
+			return nil, err
+		}
+		g.re = re
+		out = append(out, g)
+	}
+	return out, nil
+}
+
+// globRegexp supports *, ** and ?, matched against slash-separated paths
+// relative to the directory of the file they are written in.
+func globRegexp(p string) (*regexp.Regexp, error) {
+	var b strings.Builder
+	b.WriteString("^")
+	for i := 0; i < len(p); i++ {
+		switch ch := p[i]; ch {
+		case '*':
+			if i+1 < len(p) && p[i+1] == '*' {
+				i++
+				if i+1 < len(p) && p[i+1] == '/' {
+					i++
+					b.WriteString("(?:.*/)?")
+				} else {
+					b.WriteString(".*")
+				}
+			} else {
+				b.WriteString("[^/]*")
+			}
+		case '?':
+			b.WriteString("[^/]")
+		default:
+			b.WriteString(regexp.QuoteMeta(string(ch)))
+		}
+	}
+	b.WriteString("$")
+	return regexp.Compile(b.String())
+}
+
+// MatchAny applies globs in order to a slash-separated path relative to the
+// configuration's directory; a later negated match removes an earlier
+// positive one.
+func MatchAny(globs []Glob, rel string) bool {
+	matched := false
+	for _, g := range globs {
+		if g.re.MatchString(rel) {
+			matched = !g.Negate
+		}
+	}
+	return matched
+}

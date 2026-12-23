@@ -1,0 +1,542 @@
+// Package engine runs one lint: load, type-check, analyze, report.
+package engine
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"go/scanner"
+	"go/token"
+	"go/types"
+	"io"
+	"maps"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"time"
+
+	"golang.org/x/tools/go/analysis"
+	"golang.org/x/tools/go/gcexportdata"
+
+	"github.com/golyze/golyze/internal/baseline"
+	"github.com/golyze/golyze/internal/cache"
+	"github.com/golyze/golyze/internal/config"
+	"github.com/golyze/golyze/internal/driver"
+	"github.com/golyze/golyze/internal/linters"
+	"github.com/golyze/golyze/internal/load"
+	"github.com/golyze/golyze/internal/pattern"
+	"github.com/golyze/golyze/internal/report"
+	"github.com/golyze/golyze/internal/stdfacts"
+)
+
+// Options for one run.
+type Options struct {
+	Dir      string
+	Patterns []string
+	// Config applies to every file. Without it, each file has the
+	// configuration that Configs finds.
+	Config  *config.Config
+	Configs *config.Lookup
+	// Golyzes lint the files whose Go rules this golyze does not have, which
+	// are an error without it.
+	Golyzes Golyzes
+	// Part lints only the files whose configuration needs the Go rules of
+	// this golyze, for a run that lints the others and has checked all
+	// configurations. Result.Part is then the result.
+	Part  bool
+	Procs int
+	// Log receives phase timings when non-nil.
+	Log io.Writer
+	// Warn receives, during the run, what a user should know before it
+	// ends, such as a rule that has not returned for long; nil is quiet.
+	Warn io.Writer
+	// Timing records time per analyzer (costs a little).
+	Timing bool
+	// Labels tags CPU profile samples with the analyzer's name.
+	Labels bool
+	// CacheDir holds results between runs; empty runs without a cache.
+	CacheDir string
+	// HonorForeign lets the suppression comments of golangci-lint and its
+	// linters hide findings, for a comparison with golangci-lint, and reports
+	// none of the comments.
+	HonorForeign bool
+	// Compare makes a result that can be compared with another run's: every
+	// finding, since the one shown for a line can hide others, and Files.
+	Compare bool
+	// Baseline leaves out the findings within the committed record of each
+	// module, and reports the suppressions beyond it (golyze/new-suppression).
+	Baseline bool
+	// Fresh lints also when nothing changed since the last run, so that the
+	// result has everything. Results of packages still come from the cache.
+	Fresh bool
+	// ExamplesHold tells that a run with this configuration has checked the
+	// examples of its pattern rules.
+	ExamplesHold bool
+	// Fixes asks for the fixes of the issues (see report.Issue.Fix), which a
+	// result without a change since the last run leaves out otherwise.
+	Fixes bool
+	// Overlay gives, by absolute path, contents to lint files with instead of
+	// those on disk. They must be the files on disk but for their comments: the
+	// packages are listed from the disk.
+	Overlay map[string][]byte
+}
+
+// Result of one run.
+type Result struct {
+	Issues []report.Issue
+	// InBaseline is the number of findings that Options.Baseline left out,
+	// counted before one per line is kept.
+	InBaseline int
+	// Moves are the entries of the baseline that the ones above it may have been.
+	Moves []baseline.Move
+	// Errors are failures that stop analysis of some package: type errors
+	// in linted code are reported as issues instead.
+	Errors []error
+	// All are the issues before one per line is kept. A package that is
+	// checked with and without its tests can repeat them. All and Build are
+	// empty when nothing changed since the last run, which cannot happen with
+	// an unsaved configuration.
+	All   []report.Issue
+	Build Build
+	// Files are the files the run depended on outside the module cache and
+	// the standard library, set only with Options.Compare. Some may not
+	// exist.
+	Files []string
+	// Untyped are the files, of a run with Compare, of the packages that did
+	// not parse or type-check, where findings can be missing.
+	Untyped []string
+	// Configs are the golyze.yaml files, of a run with Compare, that apply to a
+	// file it linted or to the go.mod of its module.
+	Configs []string
+	// Suppressions are the //golyze:ignore comments, of a run with Compare.
+	Suppressions []Suppression
+	// ModuleDirs are the directories of the main modules.
+	ModuleDirs []string
+	// NotNeeded are the rules whose premise does not hold, per module.
+	NotNeeded []report.NotNeeded
+	// Tags are the build tags of the run.
+	Tags []string
+	// Linted lists the Go files, as written, whose findings the run reports, and
+	// the generated ones beside them. Like All, it is nil when nothing changed.
+	// It leaves out those that another golyze linted.
+	Linted func() []File
+	Part   *Part
+	// golyzes are the others that linted a part.
+	golyzes []golyzeWith
+
+	sight *sight // with Options.Fresh
+}
+
+// File is a Go file that a run linted.
+type File struct {
+	Path string
+	// Analyzed is false when analyzers skipped a package of the file, because it
+	// or one that it imports does not compile.
+	Analyzed bool
+
+	hash cache.Key
+}
+
+// Holds says whether the run linted the file with these contents.
+func (f File) Holds(src []byte) bool { return f.hash == contentHash(src) }
+
+func contentHash(src []byte) cache.Key { return cache.NewHasher("file").Bytes(src).Sum() }
+
+// Build is what a run linted.
+type Build struct {
+	GOOS, GOARCH string
+	Modules      []string // the paths of the main modules
+}
+
+// ConfigError is a problem in the configuration (exit code 2).
+type ConfigError struct{ Err error }
+
+func (e *ConfigError) Error() string { return e.Err.Error() }
+
+// Presets resolves golyze's built-in presets.
+func Presets(name string) (map[string]config.Rule, error) {
+	rest, ok := strings.CutPrefix(name, "golyze:")
+	if !ok {
+		return nil, fmt.Errorf("unknown preset %q", name)
+	}
+	out := map[string]config.Rule{}
+	add := func(l *linters.Linter, all bool) {
+		for _, c := range l.Checks {
+			if (all || c.Default) && !c.AlwaysOn {
+				out[c.ID()] = config.Rule{Level: config.Error, Source: name}
+			}
+		}
+	}
+	if rest == "recommended" {
+		for _, l := range linters.All() {
+			for _, c := range l.Checks {
+				if c.Recommended() {
+					out[c.ID()] = config.Rule{Level: config.Error, Source: name}
+				}
+			}
+		}
+		return out, nil
+	}
+	ln, all := strings.CutSuffix(rest, "/all")
+	l := linters.Get(ln)
+	if l == nil {
+		var hint string
+		if c := linters.Canonical(ln); c != ln {
+			hint = fmt.Sprintf(" (did you mean golyze:%s%s?)", c, strings.TrimPrefix(rest, ln))
+		}
+		return nil, fmt.Errorf("unknown preset %q%s", name, hint)
+	}
+	add(l, all)
+	return out, nil
+}
+
+// Checks resolves the enabled rules of a configuration and applies their
+// options to the linters. An unknown rule ID is an error at every level.
+func Checks(c *config.Config) ([]*linters.Check, error) {
+	f, err := configureOne(c)
+	if err != nil {
+		return nil, err
+	}
+	return f.checks, nil
+}
+
+// configureOne is configure for one configuration that applies to every file.
+func configureOne(c *config.Config) (*fileOptions, error) {
+	return configure([]*config.Config{c}, builtHere, func(*config.Config) use { return forFiles })
+}
+
+func builtHere(*config.Config) []string { return GoRuleModules }
+
+// use is what a configuration of a run applies to.
+type use int
+
+const (
+	// forGoMod: only a go.mod is under it. Just the rules that look at go.mod
+	// run with it, and its repository rules are not read.
+	forGoMod use = iota
+	forFiles
+	// forOthers: another golyze, which has its Go rules, lints its files. What
+	// those rules have to do with is left to that one.
+	forOthers
+)
+
+// configure resolves the rules that the configurations of a run enable, and
+// configures the linters with their first options. built returns the directories
+// of the Go rules this golyze carries for a configuration.
+func configure(configs []*config.Config, built func(*config.Config) []string, uses func(*config.Config) use) (*fileOptions, error) {
+	local, err := registerLocal(slices.DeleteFunc(slices.Clone(configs), func(c *config.Config) bool { return uses(c) == forGoMod }), built)
+	if err != nil {
+		return nil, &ConfigError{err}
+	}
+	f := &fileOptions{local: local, unbuilt: map[*config.Config]bool{}, enabled: map[*config.Config][]*linters.Check{}, isOn: map[*config.Config]map[*linters.Check]bool{}}
+	var errs []error
+	seen := map[*linters.Check]bool{}
+	for _, c := range configs {
+		f.unbuilt[c] = unbuiltGoRules(c, built(c))
+		checks, err := f.resolve(c, uses(c))
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		f.enabled[c], f.isOn[c] = checks, map[*linters.Check]bool{}
+		for _, chk := range checks {
+			f.isOn[c][chk] = true
+			if !seen[chk] {
+				seen[chk] = true
+				f.checks = append(f.checks, chk)
+			}
+		}
+	}
+	if len(errs) > 0 {
+		return nil, &ConfigError{errors.Join(errs...)}
+	}
+	if err := f.configureLinters(configs); err != nil {
+		return nil, &ConfigError{err}
+	}
+	return f, nil
+}
+
+// resolve finds the enabled rules of one configuration.
+func (f *fileOptions) resolve(c *config.Config, as use) ([]*linters.Check, error) {
+	var checks []*linters.Check
+	on := c.Enabled()
+	for _, id := range c.IDs() {
+		if as == forGoMod && strings.HasPrefix(id, "local/") {
+			continue
+		}
+		at := func(err error) error {
+			entries, _ := ruleEntries(c, id)
+			return fmt.Errorf("%s: %w", entryPlace(entries[0]), err)
+		}
+		chk, err := f.find(c, id)
+		if err != nil {
+			return nil, at(fmt.Errorf("%w%s", err, f.local.elsewhere(c, id)))
+		}
+		if as == forOthers && (chk == nil || slices.Contains(GoRules, chk.Analyzer)) {
+			continue
+		}
+		if chk != nil && chk.AlwaysOn {
+			return nil, at(fmt.Errorf("%s cannot be set: it is always an error", id))
+		}
+		if err := checkFixable(c, chk); err != nil {
+			return nil, err
+		}
+		if err := f.checkPremise(c, id, chk); err != nil {
+			return nil, at(err)
+		}
+		if _, enabled := slices.BinarySearch(on, id); !enabled {
+			continue
+		}
+		switch {
+		case as == forGoMod && !chk.GoMod:
+			continue
+		case chk == nil:
+			return nil, at(fmt.Errorf("no pattern rule defines %s, so it must be a Go rule, which this golyze was not built with", id))
+		}
+		checks = append(checks, chk)
+	}
+	return checks, nil
+}
+
+// find returns the check that a rule ID means under a configuration; see
+// localRules.lookup.
+func (f *fileOptions) find(c *config.Config, id string) (*linters.Check, error) {
+	return f.local.lookup(c, id, f.unbuilt[c])
+}
+
+// on reports whether a configuration turns a check on for some file.
+func (f *fileOptions) on(c *config.Config, chk *linters.Check) bool { return f.isOn[c][chk] }
+
+// resolvePaths returns the options with the check's path options resolved
+// against dir.
+func resolvePaths(chk *linters.Check, opts map[string]any, dir string) map[string]any {
+	if dir == "" {
+		return opts
+	}
+	out := maps.Clone(opts)
+	for k, v := range opts {
+		s, ok := v.(string)
+		if o, known := chk.Option(k); !ok || !known || !o.Path {
+			continue
+		}
+		parts := strings.Split(s, ",")
+		for i, p := range parts {
+			// go-critic trims each element too.
+			if p = strings.TrimSpace(p); p != "" && !filepath.IsAbs(p) {
+				p = filepath.Join(dir, p)
+			}
+			parts[i] = p
+		}
+		out[k] = strings.Join(parts, ",")
+	}
+	return out
+}
+
+// GoRules are the analyzers of the repository's Go rules, set in a golyze
+// built with them (see golyzemain).
+var GoRules []*analysis.Analyzer
+
+// GoRuleModules are the directories of the Go rule modules that GoRules are
+// from, and GoRuleCounts is the number of GoRules of each.
+var (
+	GoRuleModules []string
+	GoRuleCounts  []int
+)
+
+// GoRulesHeld says why the source of GoRules does not show that their
+// findings depend only on what the cutoffs know (see package rulescan).
+// Empty, the Go rules take part in both cutoffs.
+var GoRulesHeld []string
+
+// goRuleHeld reports whether a Go rule is among checks and GoRulesHeld
+// applies to it.
+func goRuleHeld(checks []*linters.Check) bool {
+	return len(GoRulesHeld) > 0 && slices.ContainsFunc(checks, func(c *linters.Check) bool { return slices.Contains(GoRules, c.Analyzer) })
+}
+
+// heldReasons shortens GoRulesHeld for the log.
+func heldReasons() string {
+	const limit = 3
+	if n := len(GoRulesHeld) - limit; n > 0 {
+		return fmt.Sprintf("%s; and %d more", strings.Join(GoRulesHeld[:limit], "; "), n)
+	}
+	return strings.Join(GoRulesHeld, "; ")
+}
+
+// IsWorker marks a golyze built with Go rules, which never replaces itself
+// with another.
+var IsWorker bool
+
+// SourceDir returns golyze's module root; golyzemain sets it.
+var SourceDir = func() string { return "" }
+
+// PrepareHeap readies the heap for a run that analyzes packages: golyze's
+// command sets it to mark the heap for huge pages. Run calls it only past
+// the no-change check, whose short runs it slowed by 12 to 14%.
+var PrepareHeap = func() {}
+
+// GoRuleDirs returns the rule directories holding a Go rule module, when the
+// configuration enables a local rule that no pattern rule defines and this
+// golyze does not carry Go rules yet: the run then needs a golyze built with
+// them.
+func GoRuleDirs(c *config.Config) []string {
+	if IsWorker {
+		return nil
+	}
+	return goRuleDirs(c)
+}
+
+// goRuleDirs is GoRuleDirs whatever golyze this is. It goes by the names of the
+// pattern rules' files, and leaves a mistake in one to the run.
+func goRuleDirs(c *config.Config) []string {
+	mods := goModules(c.RuleDirs)
+	if len(mods) == 0 {
+		return nil
+	}
+	defined := map[string]bool{}
+	for _, file := range pattern.Files(c.RuleDirs) {
+		defined["local/"+strings.TrimSuffix(filepath.Base(file), ".yaml")] = true
+	}
+	for _, id := range c.Enabled() {
+		if strings.HasPrefix(id, "local/") && !defined[id] {
+			return mods
+		}
+	}
+	return nil
+}
+
+// goModules returns the rule directories that hold a Go rule module.
+func goModules(dirs []string) []string {
+	var mods []string
+	for _, d := range dirs {
+		if _, err := os.Stat(filepath.Join(d, "go.mod")); err == nil {
+			mods = append(mods, d)
+		}
+	}
+	return mods
+}
+
+// unbuiltGoRules reports whether the configuration sees Go rules that this
+// golyze, whose own are those in built, was not built with.
+func unbuiltGoRules(c *config.Config, built []string) bool {
+	return slices.ContainsFunc(goModules(c.RuleDirs), func(m string) bool { return !IsWorker || !slices.Contains(built, m) })
+}
+
+// suggest names the rule ID nearest to id, among those of the visible checks
+// and others.
+func suggest(id string, visible func(*linters.Check) bool, others ...string) string {
+	if ln, cn, ok := strings.Cut(id, "/"); ok {
+		id = linters.Canonical(ln) + "/" + cn
+	}
+	ids := others
+	for _, l := range linters.All() {
+		for _, c := range l.Checks {
+			if visible(c) {
+				ids = append(ids, c.ID())
+			}
+		}
+	}
+	return nearest(id, ids)
+}
+
+func nearest(id string, ids []string) string {
+	best, bestD := "", 4
+	for _, other := range ids {
+		if d := distance(id, other); d < bestD {
+			best, bestD = other, d
+		}
+	}
+	if best == "" {
+		return ""
+	}
+	return fmt.Sprintf(" (did you mean %s?)", best)
+}
+
+func distance(a, b string) int {
+	prev := make([]int, len(b)+1)
+	for j := range prev {
+		prev[j] = j
+	}
+	for i := 1; i <= len(a); i++ {
+		cur := make([]int, len(b)+1)
+		cur[0] = i
+		for j := 1; j <= len(b); j++ {
+			cost := 1
+			if a[i-1] == b[j-1] {
+				cost = 0
+			}
+			cur[j] = min(prev[j]+1, cur[j-1]+1, prev[j-1]+cost)
+		}
+		prev = cur
+	}
+	return prev[len(b)]
+}
+
+// StdFacts computes the facts bundle of the standard library for the build
+// the go command in dir describes, with every analyzer golyze has.
+func StdFacts(dir string) (*stdfacts.Bundle, error) {
+	g, err := load.Load(load.Options{Dir: dir, Patterns: []string{"std"}})
+	if err != nil {
+		return nil, err
+	}
+	key := stdfacts.Key(g.Toolchain, g.GoEnv, nil)
+	if key == "" {
+		return nil, fmt.Errorf("this build cannot have a standard library bundle (toolchain %q, env %v)", g.Toolchain, g.GoEnv)
+	}
+	var analyzers []*analysis.Analyzer
+	for _, l := range linters.All() {
+		for _, c := range l.Checks {
+			analyzers = append(analyzers, c.Analyzer)
+		}
+	}
+	facts := driver.FactAnalyzers(analyzers)
+	fset := token.NewFileSet()
+	dr := driver.Run(g, driver.Options{
+		Fset:        fset,
+		Roots:       g.Roots,
+		Sizes:       types.SizesFor("gc", g.GoEnv["GOARCH"]),
+		Analyzers:   facts,
+		FactsOnly:   true,
+		ExportFacts: true,
+	})
+	// Analyzer failures are not errors here: on a package with type errors
+	// (cgo packages with a faked `import "C"`) a run as a dependency fails
+	// the same way and keeps the facts exported until then, and so does
+	// the bundle.
+	b := &stdfacts.Bundle{Key: key, Flags: stdfacts.Flags(facts), Packages: map[string][]byte{}, Types: map[string][]byte{}}
+	for _, p := range g.Packages {
+		if !p.Standard {
+			continue
+		}
+		u := dr.Units[p]
+		if u == nil || u.Types == nil {
+			continue
+		}
+		b.Packages[p.PkgPath] = dr.Facts[p]
+		var buf bytes.Buffer
+		if err := gcexportdata.Write(&buf, fset, u.Types); err != nil {
+			return nil, fmt.Errorf("%s: %w", p.PkgPath, err)
+		}
+		b.Types[p.PkgPath] = buf.Bytes()
+	}
+	return b, nil
+}
+
+func ms(d time.Duration) float64 { return float64(d.Microseconds()) / 1000 }
+
+func errPos(err error) token.Position {
+	var list scanner.ErrorList
+	if errors.As(err, &list) && len(list) > 0 {
+		return list[0].Pos
+	}
+	return token.Position{}
+}
+
+func goarch() string {
+	if a := os.Getenv("GOARCH"); a != "" {
+		return a
+	}
+	return runtime.GOARCH
+}

@@ -1,0 +1,45 @@
+# honnef.co/go/tools (golyze copy)
+
+A copy of the packages golyze uses from honnef.co/go/tools (MIT, see
+LICENSE and LICENSE-THIRD-PARTY), wired in with a `replace` in golyze's
+go.mod. The test data stays upstream: `go test ./internal/third_party/staticcheck`
+runs every check's test data from the upstream module in the module cache.
+
+The version, and the files that differ from upstream, are in
+[copies.yaml](../../upstream/copies.yaml).
+
+Changes, all in `pattern/match.go`, keep what the pattern matcher matches:
+
+- The bindings map is made on the first binding, not for every node tried.
+- A pattern node's fields are found in the AST node's type through a table
+  built once per pair of types, in place of a lookup of each field by name
+  and a comparison of the types' names for every node tried.
+- `Symbol` tests the identifier or selector a call names without building an
+  `Or` pattern for every node, and rejects an object whose name is not the
+  last element of the names it accepts before building its qualified name.
+
+One package is added: `golyze/typeindex` exposes the type index analyzer the
+checks share, so that golyze can build it again from fewer files for them
+(driver.Options.Views), and to have it forward to the index of
+golang.org/x/tools' copy of the package, which govet's checks build
+(`Share`). The two copies differ only in a helper of `Calls` that x/tools
+has since moved to the inspector, so the index in
+`internal/xtools-internal/typesinternal/typeindex` gains a `shared` field
+its methods forward to when set, and `Shared`, which makes such an index.
+
+The results of the `fact_purity`, `fact_deprecated` and `nilness` analyzers
+collect the facts the pass sees on first use, through methods (`Pure`,
+`Object`, `Package`, `Nilness`), instead of building maps of every fact of
+every dependency for each package: only checks of root packages read them.
+
+`go/types/typeutil`'s `NewTypeSet` and `CoreType` answer for a type that is
+neither an interface, a type parameter, a union nor invalid without
+`typeparams.NormalTerms`, whose answer for such a type is the type alone.
+
+`go/ir` gains `Package.SkipInit`, which leaves chosen package-level
+initializers out of the package's init function; golyze sets it for those of
+generated files.
+
+Update the copy by taking the upstream packages again (the list is
+`go list -deps -test ./...` filtered to the module) and reapplying these
+changes.

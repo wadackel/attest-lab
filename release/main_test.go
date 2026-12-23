@@ -136,6 +136,7 @@ func newRepo(t *testing.T) *repo {
 	r.git("init", "--quiet", "--initial-branch=main", work)
 	t.Chdir(work)
 	r.git("remote", "add", "origin", filepath.Join(dir, "origin"))
+	r.commitTo("ci: one", workflowDir+"/ci.yaml")
 	return r
 }
 
@@ -293,6 +294,20 @@ func TestFailedCI(t *testing.T) {
 	if body := r.read("body"); !strings.Contains(body, "four") || strings.Contains(body, "three") {
 		t.Errorf("body: %s", body)
 	}
+}
+
+// GitHub refuses the tag on a commit whose workflows main has changed since.
+func TestChangedWorkflows(t *testing.T) {
+	r := newRepo(t)
+	r.commit("feat: one")
+	r.want("", "chore(release): v0.0.1")
+	r.pass(r.merge())
+	changed := r.commitTo("ci: two", workflowDir+"/ci.yaml")
+	r.want("", "chore(release): v0.0.1")
+	r.untagged("v0.0.1")
+	r.pass(changed)
+	r.want("v0.0.1", "chore(release): v0.0.1")
+	r.tagged("v0.0.1", changed)
 }
 
 func TestInterruptedRun(t *testing.T) {

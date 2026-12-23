@@ -1,0 +1,1018 @@
+// Package driver parses, type-checks and analyzes a package graph.
+//
+// Work is a graph of tasks: parse a package, type-check it after its
+// imports, and run each analyzer on it after the analyzers it requires
+// and, when the analyzer uses facts, after the same analyzer on the
+// packages it imports. Scheduling single analyzers rather than whole
+// packages lets expensive analyzers without facts (building IR above all)
+// run in parallel across the graph, leaving only fact propagation on the
+// dependency chain.
+//
+// Every package comes from one type-checking universe, so a types.Object
+// is the same pointer in the package that declares it and in its
+// importers, and facts are kept as plain values keyed by object. Those of an
+// analyzer golyze does not know are encoded and decoded once on the way to
+// importers, which then read the same whether the package is analyzed in
+// this run or comes from the cache.
+package driver
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"go/ast"
+	"go/token"
+	"go/types"
+	"os"
+	"reflect"
+	"runtime"
+	"runtime/pprof"
+	"slices"
+	"sync"
+	"time"
+
+	"golang.org/x/tools/go/analysis"
+	"golang.org/x/tools/go/gcexportdata"
+
+	"github.com/golyze/golyze/internal/check"
+	"github.com/golyze/golyze/internal/load"
+)
+
+// Diagnostic is one analyzer report on a root package.
+type Diagnostic struct {
+	Pkg      *load.Package
+	Analyzer *analysis.Analyzer
+	// Seq is the report order within the analyzer's pass.
+	Seq int
+	// Rerun is 0 for the first run of the analyzer on the package, and i+1
+	// for Options.Reruns[i].
+	Rerun int
+	analysis.Diagnostic
+}
+
+// Options control one run.
+type Options struct {
+	Fset *token.FileSet
+	// Preparse holds root files parsed into Fset before the listing.
+	Preparse *check.Preparse
+	// Refers, when set, says which packages record what they refer to in
+	// their dependencies (check.Unit.Refers).
+	Refers func(*load.Package) bool
+	// ReadFile is what analyzers read files with; nil reads from disk.
+	ReadFile  func(string) ([]byte, error)
+	Sizes     types.Sizes
+	Procs     int
+	Analyzers []*analysis.Analyzer // whose diagnostics are reported
+	// Select, when set, says which of Analyzers run on a root. Those with
+	// facts run on every root, for its importers.
+	Select func(root *load.Package) *Selection
+	Timing bool
+	// Slow, when set, is called once for a run of an analyzer on a package
+	// that has not returned after SlowAfter, while it goes on. Calls come
+	// one at a time, and none is made after Run returns.
+	Slow      func(*analysis.Analyzer, *load.Package)
+	SlowAfter time.Duration
+	// Labels runs each analyzer under a pprof label with its name.
+	Labels bool
+	// Facts returns facts computed earlier for a dependency, as
+	// Result.Facts holds them. A package with facts is checked without
+	// function bodies and runs no analyzers.
+	Facts func(p *load.Package) ([]byte, bool)
+	// FactsOnly runs only analyzers with facts, and what they require, on
+	// the roots too.
+	FactsOnly bool
+	// ExportFacts fills Result.Facts.
+	ExportFacts bool
+	// Finished, when set, is called once per package of the run as soon
+	// as its check and analyzers are done, from the goroutine that
+	// finished the last of them, so the caller can store a package while
+	// others are still analyzed. Its facts are encoded for it there.
+	Finished func(Finished)
+	// Roots are the packages whose diagnostics are reported. A run that
+	// only computes facts passes none: an empty list is not the graph's
+	// roots.
+	Roots []*load.Package
+	// Compute lists more packages to run the facts analyzers on, as on a
+	// dependency without given facts, though no root imports them.
+	Compute []*load.Package
+	// Maybe lists packages computed as those of Compute are, unless Prune
+	// finds that no other package of the run refers to them.
+	Maybe []*load.Package
+	// Prune checks a dependency against only the imports its checked
+	// source refers to, and leaves out packages only such imports reach.
+	Prune bool
+	// StdTypes returns the export data of a standard library package, or
+	// nil. A package with export data, and no facts to compute, is read
+	// from it instead of being parsed and checked.
+	StdTypes func(p *load.Package) []byte
+	// Skip reports whether the diagnostics in a root's file are dropped
+	// whatever they are. Local analyzers do not see such a file, unless it
+	// holds a line directive.
+	Skip func(*ast.File) bool
+	// Local marks analyzers whose diagnostics in a file depend only on that
+	// file's syntax and the whole package's types and facts, so that run on
+	// fewer files they report the same in those files. One with facts or a
+	// result is not taken as local.
+	Local map[*analysis.Analyzer]bool
+	// Views marks analyzers whose result is made from the pass's files
+	// alone, such as inspect: a local analyzer takes the result of a copy
+	// run on the files it sees.
+	Views map[*analysis.Analyzer]bool
+	// Reruns run some of Analyzers again on roots, in this order, each with
+	// other settings of the same analyzers.
+	Reruns []Rerun
+	// RerunRequired marks the analyzers that run again before an analyzer
+	// of a rerun that requires them, because the settings change their
+	// results too. An analyzer with facts never is: importers and reruns
+	// read the facts of the first run.
+	RerunRequired map[*analysis.Analyzer]bool
+}
+
+// Selection is a set of analyzers that roots can share.
+type Selection struct{ Analyzers []*analysis.Analyzer }
+
+// Finished is one package whose check and analyzers are done.
+type Finished struct {
+	Unit *check.Unit
+	// Diagnostics are the package's, when it is a root.
+	Diagnostics []Diagnostic
+	// Facts and FactsDigest are what Result.Facts and Result.FactsDigest
+	// would hold for the package.
+	Facts       []byte
+	FactsDigest [32]byte
+	// Clean is false once the run has recorded an error, here or in any
+	// package before.
+	Clean bool
+	// Pruned: the package was checked against Kept only, not against all
+	// its imports.
+	Pruned bool
+	Kept   []*load.Package
+	// Skipped: a package of Options.Maybe that no other package of the run
+	// refers to; it was not computed.
+	Skipped bool
+}
+
+// Result of a run.
+type Result struct {
+	Units       map[*load.Package]*check.Unit
+	Diagnostics []Diagnostic
+	Errors      []error
+	// Time spent per analyzer, summed over packages, when Options.Timing.
+	Time map[*analysis.Analyzer]time.Duration
+	// CheckDone is when the last type check finished.
+	CheckDone time.Duration
+	// Facts holds, per package that ran analyzers with facts, the facts
+	// they exported, when Options.ExportFacts.
+	Facts map[*load.Package][]byte
+	// FactsDigest identifies the content of Facts across processes.
+	FactsDigest map[*load.Package][32]byte
+	// Spent sums task time by kind of package ("root", "std", "dep") and
+	// phase ("parse", "check", "analyze"), when Options.Timing.
+	Spent map[[2]string]time.Duration
+}
+
+// NeedsFacts reports whether running analyzers requires running some
+// analyzer on dependencies too.
+func NeedsFacts(analyzers []*analysis.Analyzer) bool {
+	return len(factAnalyzers(closure(analyzers))) > 0
+}
+
+// FactAnalyzers lists the analyzers that running analyzers also runs on
+// dependencies: those with facts and what they require.
+func FactAnalyzers(analyzers []*analysis.Analyzer) []*analysis.Analyzer {
+	return factAnalyzers(closure(analyzers))
+}
+
+// closure lists analyzers with everything they require, requirements first.
+func closure(analyzers []*analysis.Analyzer) []*analysis.Analyzer {
+	var out []*analysis.Analyzer
+	seen := map[*analysis.Analyzer]bool{}
+	var visit func(a *analysis.Analyzer)
+	visit = func(a *analysis.Analyzer) {
+		if seen[a] {
+			return
+		}
+		seen[a] = true
+		for _, r := range a.Requires {
+			visit(r)
+		}
+		out = append(out, a)
+	}
+	for _, a := range analyzers {
+		visit(a)
+	}
+	return out
+}
+
+// factAnalyzers is the part of a closure that must also run on
+// dependencies: analyzers with facts and what they require.
+func factAnalyzers(all []*analysis.Analyzer) []*analysis.Analyzer {
+	var withFacts []*analysis.Analyzer
+	for _, a := range all {
+		if len(a.FactTypes) > 0 {
+			withFacts = append(withFacts, a)
+		}
+	}
+	return closure(withFacts)
+}
+
+type node struct {
+	export     []byte // see Options.StdTypes
+	fromExport bool
+	unit       *check.Unit
+	root       bool
+	run        []*analysis.Analyzer
+	// bodyOnly is depPlan.bodyOnly for a dependency planned at ModeDecl.
+	bodyOnly map[*analysis.Analyzer]bool
+	// factless: a dependency planned at ModeDecl was found to hold none of
+	// depPlan.markers, so it is checked at ModeAPI and its analyzers skipped.
+	factless bool
+
+	parse, check *task
+	actions      map[*analysis.Analyzer]*task
+
+	// prunable: the package may be checked against only the imports its
+	// checked source refers to, found once it is parsed. pruned: it is,
+	// and kept lists them; the others are given as empty packages.
+	prunable bool
+	pruned   bool
+	kept     []*load.Package
+	// static: the package is needed whatever the parsed sources show;
+	// otherwise its parse waits for its importers', and it is skipped
+	// unless one of them that is needed refers to it.
+	static  bool
+	skipped bool
+
+	given    []byte // facts from Options.Facts
+	hasGiven bool
+
+	// On roots, when Options.Skip is set: views holds the copy of each
+	// view, copyOf the reverse, and local the analyzers that take views'
+	// copies (the local ones and the copies). files are the files they
+	// see, when Skip matched some; nil means all of them.
+	views, copyOf map[*analysis.Analyzer]*analysis.Analyzer
+	local         map[*analysis.Analyzer]bool
+	files         []*ast.File
+
+	mu        sync.Mutex
+	results   map[*analysis.Analyzer]any
+	failed    map[*analysis.Analyzer]bool
+	remaining int // analyzer tasks not yet finished; at 0 syntax is dropped
+	diags     []Diagnostic
+	consumers map[*analysis.Analyzer]int
+
+	// facts exported by this package's passes, one entry per fact analyzer,
+	// allocated up front so passes on the same package never write the map
+	// concurrently.
+	facts map[*analysis.Analyzer]*exports
+
+	reruns map[*analysis.Analyzer]*rerunCopy
+}
+
+type objKey struct {
+	obj types.Object
+	t   reflect.Type
+}
+
+// Run parses, type-checks and analyzes the packages the roots of g need.
+func Run(g *load.Graph, o Options) *Result {
+	procs := o.Procs
+	if procs <= 0 {
+		procs = runtime.GOMAXPROCS(0)
+	}
+	all := closure(o.Analyzers)
+	withFacts := factAnalyzers(all)
+	if o.FactsOnly {
+		all = withFacts
+	}
+	registerFacts(withFacts)
+	owners := map[factOwner]*analysis.Analyzer{}
+	for _, a := range withFacts {
+		for _, f := range a.FactTypes {
+			owners[factOwner{a.Name, reflect.TypeOf(f)}] = a
+		}
+	}
+	enabled := map[*analysis.Analyzer]bool{}
+	for _, a := range o.Analyzers {
+		enabled[a] = true
+	}
+	rootList := o.Roots
+	roots := map[*load.Package]bool{}
+	for _, r := range rootList {
+		roots[r] = true
+	}
+	if o.ReadFile == nil {
+		o.ReadFile = os.ReadFile
+	}
+	copts := check.Options{Fset: o.Fset, Sizes: o.Sizes, Preparse: o.Preparse, Refers: o.Refers, ReadFile: g.Sources.ReadFile}
+	var stdMu sync.Mutex
+	stdImports := map[string]*types.Package{}
+	deps := planDeps(withFacts)
+	copies := views(all, o)
+	copyOf := map[*analysis.Analyzer]*analysis.Analyzer{}
+	local := map[*analysis.Analyzer]bool{}
+	rootRun := all
+	if len(copies) > 0 {
+		// Each copy right after its original, so that tasks are made
+		// after those they wait for.
+		rootRun = nil
+		for _, a := range all {
+			rootRun = append(rootRun, a)
+			local[a] = isLocal(o, a)
+			if c := copies[a]; c != nil {
+				rootRun = append(rootRun, c)
+				copyOf[c], local[c] = a, true
+			}
+		}
+	}
+	selected := map[*Selection][]*analysis.Analyzer{}
+	runOn := func(p *load.Package) []*analysis.Analyzer {
+		if o.Select == nil || o.FactsOnly {
+			return rootRun
+		}
+		sel := o.Select(p)
+		run, ok := selected[sel]
+		if !ok {
+			keep := map[*analysis.Analyzer]bool{}
+			for _, a := range closure(append(slices.Clone(sel.Analyzers), withFacts...)) {
+				keep[a] = true
+			}
+			for _, a := range rootRun {
+				if keep[a] || keep[copyOf[a]] {
+					run = append(run, a)
+				}
+			}
+			selected[sel] = run
+		}
+		return run
+	}
+	copied := newRerunCopies(o)
+	for c, rc := range copied.byCopy {
+		enabled[c] = enabled[rc.orig]
+	}
+	// Every package a root imports is needed for its types; with facts,
+	// the fact analyzers also run on all of them.
+	nodes := map[*load.Package]*node{}
+	var order []*load.Package
+	var mark func(p *load.Package)
+	mark = func(p *load.Package) {
+		if nodes[p] != nil || p.IsTestMain() {
+			return
+		}
+		mode := check.ModeAPI
+		run := []*analysis.Analyzer(nil)
+		var given []byte
+		hasGiven := false
+		if roots[p] {
+			mode, run = check.ModeFull, append(slices.Clip(runOn(p)), copied.run[p]...)
+		} else if len(withFacts) > 0 {
+			if o.Facts != nil {
+				given, hasGiven = o.Facts(p)
+			}
+			if !hasGiven {
+				mode, run = check.ModeFull, withFacts
+				if !p.Standard {
+					mode, run = deps.mode, deps.run
+				}
+			}
+		}
+		n := &node{
+			unit:      &check.Unit{Pkg: p, Mode: mode},
+			root:      roots[p],
+			run:       run,
+			results:   map[*analysis.Analyzer]any{},
+			failed:    map[*analysis.Analyzer]bool{},
+			remaining: len(run),
+			consumers: map[*analysis.Analyzer]int{},
+			facts:     map[*analysis.Analyzer]*exports{},
+			reruns:    copied.byCopy,
+		}
+		if mode == check.ModeDecl {
+			n.bodyOnly = deps.bodyOnly
+		}
+		if roots[p] && len(copies) > 0 {
+			n.views, n.copyOf, n.local = copies, copyOf, local
+		}
+		if p.Standard && !roots[p] && o.StdTypes != nil && (hasGiven || len(withFacts) == 0) {
+			n.export = o.StdTypes(p)
+		}
+		facts := run
+		if hasGiven {
+			facts = withFacts
+			n.given = given
+			n.hasGiven = true
+		}
+		for _, a := range facts {
+			if len(a.FactTypes) > 0 {
+				n.facts[a] = newExports()
+			}
+		}
+		for _, a := range run {
+			for _, r := range a.Requires {
+				n.consumers[n.requirement(a, r)]++
+			}
+			if orig := n.copyOf[a]; orig != nil {
+				n.consumers[orig]++
+			}
+		}
+		nodes[p] = n
+		for _, dep := range p.Imports {
+			mark(dep)
+		}
+		order = append(order, p)
+	}
+	for _, r := range rootList {
+		mark(r)
+	}
+	for _, p := range o.Compute {
+		mark(p)
+	}
+	for _, p := range o.Maybe {
+		mark(p)
+	}
+	sources := append(slices.Clone(rootList), o.Compute...)
+	importers := planPrune(order, nodes, sources, o.Prune)
+
+	var byTypes sync.Map // *types.Package -> *node, filled as packages are checked
+	height := heights(order, nodes)
+	var resMu sync.Mutex
+	// unshared: some facts could not be encoded, reported once the run is over.
+	unshared := false
+	res := &Result{Units: map[*load.Package]*check.Unit{}, Time: map[*analysis.Analyzer]time.Duration{}, Spent: map[[2]string]time.Duration{}}
+	timed := func(p *load.Package, phase string, f func()) func() {
+		if !o.Timing {
+			return f
+		}
+		kind := "dep"
+		if roots[p] {
+			kind = "root"
+		} else if p.Standard {
+			kind = "std"
+		}
+		return func() {
+			t := time.Now()
+			f()
+			d := time.Since(t)
+			resMu.Lock()
+			res.Spent[[2]string{kind, phase}] += d
+			resMu.Unlock()
+		}
+	}
+	finish := func(n *node) {
+		if o.Finished == nil {
+			return
+		}
+		f := Finished{Unit: n.unit, Diagnostics: n.diags, Pruned: n.pruned, Kept: n.kept, Skipped: n.skipped}
+		var err error
+		if len(n.run) > 0 && n.unit.Types != nil {
+			f.Facts, f.FactsDigest, err = encodeFacts(n)
+		}
+		resMu.Lock()
+		if err != nil {
+			res.Errors = append(res.Errors, err)
+		}
+		unshared = unshared || n.hasFactError()
+		f.Clean = len(res.Errors) == 0 && !unshared
+		resMu.Unlock()
+		o.Finished(f)
+	}
+	if o.Finished != nil {
+		fixFactTypeIDs(withFacts)
+	}
+	var tasks []*task
+	// actionTasks holds the analyzer tasks of the first run, then those of
+	// each rerun.
+	actionTasks := make([][]*task, len(o.Reruns)+1)
+	behind := newFactRuns(nodes)
+	slow := &slowRuns{after: o.SlowAfter, report: o.Slow}
+	t0 := time.Now()
+	for _, p := range order {
+		n := nodes[p]
+		res.Units[p] = n.unit
+		h := height[p]
+		n.parse = &task{priority: 3*h + 1, run: timed(p, "parse", func() {
+			if !n.needed(importers[p], nodes) {
+				n.skipped = true
+				return
+			}
+			if n.export != nil {
+				return
+			}
+			if p.Cgo && !p.Standard {
+				// Without cgo's files the package is checked as written,
+				// with import "C" faked; the caller reports the error.
+				_ = g.WaitCgo()
+			}
+			popts := copts
+			if n.unit.Mode == check.ModeDecl && deps.markers != nil {
+				srcs, read := readSources(p.GoFiles, g.Sources.ReadFile)
+				if deps.factless(srcs) {
+					n.unit.Mode, n.factless = check.ModeAPI, true
+				}
+				popts.ReadFile = read
+			}
+			check.Parse(popts, n.unit)
+			if n.unit.Mode == check.ModeDecl && deps.needsBodies(n.unit) {
+				// Parsed again: below ModeFull the bodies were blanked.
+				n.unit.Mode = check.ModeFull
+				n.unit.ParseErrors = nil
+				check.Parse(copts, n.unit)
+			}
+			if n.prunable && n.unit.Mode != check.ModeFull && len(n.unit.ParseErrors) == 0 {
+				n.kept, n.pruned = keptImports(g, n.unit), true
+			}
+			if n.views != nil {
+				if kept := keptFiles(n.unit.Files, o.Skip); len(kept) < len(n.unit.Files) {
+					n.files = kept
+				}
+			}
+		})}
+		n.check = &task{priority: 3*h + 2, run: timed(p, "check", func() {
+			if n.skipped {
+				if len(n.run) == 0 {
+					finish(n)
+				}
+				return
+			}
+			u := n.unit
+			for _, dep := range n.imports() {
+				if dn := nodes[dep]; dn != nil && (dn.unit.Types == nil || len(dn.unit.ParseErrors) > 0 || dn.unit.DepErrors) {
+					u.DepErrors = true
+				}
+			}
+			if n.export != nil {
+				// Export data of one package also declares what it uses of
+				// the packages it imports, so all reads share one map and
+				// one lock; dependencies are read first, as they finish
+				// first.
+				stdMu.Lock()
+				// Copies of a package with the same path (PGO's) share the
+				// package read first: reading it again would set the imports
+				// of a package others may be using.
+				pkg := stdImports[p.PkgPath]
+				var err error
+				if pkg == nil || !pkg.Complete() {
+					pkg, err = gcexportdata.Read(bytes.NewReader(n.export), o.Fset, stdImports, p.PkgPath)
+					if pkg != nil {
+						// Export data lists as imports only the packages its
+						// API refers to; analyzers that walk Imports (musttag)
+						// expect what the source imports, as a checked package
+						// has.
+						var imps []*types.Package
+						for _, dep := range p.Imports {
+							if dep.PkgPath == "unsafe" {
+								imps = append(imps, types.Unsafe)
+							} else if dn := nodes[dep]; dn != nil && dn.unit.Types != nil {
+								imps = append(imps, dn.unit.Types)
+							}
+						}
+						pkg.SetImports(imps)
+					}
+				}
+				stdMu.Unlock()
+				n.export, n.fromExport = nil, true
+				if err != nil {
+					resMu.Lock()
+					res.Errors = append(res.Errors, fmt.Errorf("%s: reading standard library types: %w", p.ID, err))
+					resMu.Unlock()
+				}
+				u.Types = pkg
+			} else {
+				check.TypeCheck(copts, u, func(id string) *types.Package {
+					dep := g.ByID[id]
+					if n.pruned && dep != nil && !slices.Contains(n.kept, dep) {
+						// Nothing the checked source declares refers to it.
+						pkg := types.NewPackage(dep.PkgPath, dep.Name)
+						pkg.MarkComplete()
+						return pkg
+					}
+					if dn := nodes[dep]; dn != nil {
+						return dn.unit.Types
+					}
+					return nil
+				})
+			}
+			if u.Types != nil {
+				if n.hasGiven {
+					if err := decodeFacts(n, n.given, owners); err != nil {
+						resMu.Lock()
+						res.Errors = append(res.Errors, err)
+						resMu.Unlock()
+					}
+					n.given = nil
+				}
+				byTypes.Store(u.Types, n)
+			}
+			resMu.Lock()
+			res.CheckDone = max(res.CheckDone, time.Since(t0))
+			resMu.Unlock()
+			if len(n.run) == 0 {
+				finish(n)
+			}
+		})}
+		n.check.after(n.parse)
+		for _, dep := range p.Imports {
+			if dn := nodes[dep]; dn != nil {
+				n.check.after(dn.check)
+			}
+		}
+		tasks = append(tasks, n.parse, n.check)
+		n.actions = map[*analysis.Analyzer]*task{}
+		for _, a := range n.run {
+			t := &task{priority: 3 * h}
+			t.run = timed(p, "analyze", func() {
+				diags, d, err := runAction(o, n, a, &byTypes, enabled, slow)
+				resMu.Lock()
+				res.Diagnostics = append(res.Diagnostics, diags...)
+				if err != nil {
+					res.Errors = append(res.Errors, err)
+				}
+				if o.Timing {
+					res.Time[n.original(a)] += d
+				}
+				resMu.Unlock()
+				if n.done(diags) {
+					finish(n)
+				}
+			})
+			t.after(n.check)
+			for _, r := range a.Requires {
+				t.after(n.actions[n.requirement(a, r)])
+			}
+			if orig := n.copyOf[a]; orig != nil {
+				t.after(n.actions[orig])
+			}
+			if len(a.FactTypes) > 0 {
+				t.after(behind.prereqs(p, a)...)
+			}
+			n.actions[a] = t
+			tasks = append(tasks, t)
+			if len(o.Reruns) > 0 {
+				i := 0
+				if rc := n.reruns[a]; rc != nil {
+					i = rc.rerun
+				}
+				actionTasks[i] = append(actionTasks[i], t)
+			}
+		}
+	}
+	for _, p := range order {
+		for _, d := range importers[p] {
+			nodes[p].parse.after(nodes[d].parse)
+		}
+	}
+	execute(append(tasks, separateReruns(o.Reruns, actionTasks)...), procs)
+	res.Errors = append(res.Errors, factErrors(order, nodes)...)
+	if o.ExportFacts {
+		res.Facts = map[*load.Package][]byte{}
+		res.FactsDigest = map[*load.Package][32]byte{}
+		// In dependency order: gob numbers types in the order it first
+		// meets them, so map order would change the bytes between runs.
+		for _, p := range order {
+			n := nodes[p]
+			if len(n.run) == 0 || n.unit.Types == nil {
+				continue
+			}
+			data, digest, err := encodeFacts(n)
+			if err != nil {
+				res.Errors = append(res.Errors, err)
+				continue
+			}
+			res.Facts[p] = data
+			res.FactsDigest[p] = digest
+		}
+	}
+	return res
+}
+
+// heights gives each package the length of the longest import chain from
+// a root down to it, so the scheduler starts deep packages first.
+func heights(order []*load.Package, nodes map[*load.Package]*node) map[*load.Package]int {
+	h := map[*load.Package]int{}
+	for i := len(order) - 1; i >= 0; i-- {
+		p := order[i]
+		for _, dep := range p.Imports {
+			if nodes[dep] != nil {
+				h[dep] = max(h[dep], h[p]+1)
+			}
+		}
+	}
+	return h
+}
+
+func runAction(o Options, n *node, a *analysis.Analyzer, byTypes *sync.Map, enabled map[*analysis.Analyzer]bool, slow *slowRuns) (diags []Diagnostic, d time.Duration, err error) {
+	u := n.unit
+	if n.factless || n.skipped || u.Mode == check.ModeDecl && n.bodyOnly[a] {
+		return nil, 0, nil
+	}
+	hasErrors := u.Types == nil || len(u.ParseErrors) > 0 || len(u.TypeErrors) > 0 || u.DepErrors
+	// The analyzer itself for a copy of a rerun: its Run may be another one
+	// than when the copy was made, and its facts are kept under it.
+	self, rerun := a, 0
+	if rc := n.reruns[a]; rc != nil {
+		self, rerun = rc.orig, rc.rerun
+	}
+	n.mu.Lock()
+	skip := (hasErrors && !a.RunDespiteErrors) || slices.ContainsFunc(a.Requires, func(r *analysis.Analyzer) bool { return n.failed[n.requirement(a, r)] })
+	if skip {
+		n.failed[a] = true
+	}
+	resultOf := make(map[*analysis.Analyzer]any, len(a.Requires))
+	for _, r := range a.Requires {
+		resultOf[r] = n.results[n.requirement(a, r)]
+	}
+	// A copy on a root that sees all its files gives the original's result.
+	orig := n.copyOf[a]
+	alias := orig != nil && n.files == nil
+	var aliased any
+	if alias {
+		skip = skip || n.failed[orig]
+		aliased = n.results[orig]
+	}
+	n.mu.Unlock()
+	if !skip {
+		report := func(d analysis.Diagnostic) {
+			if n.root && enabled[a] {
+				diags = append(diags, Diagnostic{Pkg: u.Pkg, Analyzer: self, Seq: len(diags), Rerun: rerun, Diagnostic: d})
+			}
+		}
+		pass := newPass(o, n, self, byTypes, resultOf, report)
+		if rerun > 0 {
+			pass.ExportObjectFact = func(types.Object, analysis.Fact) {}
+			pass.ExportPackageFact = func(analysis.Fact) {}
+		}
+		if n.local[self] && n.files != nil {
+			pass.Files = n.files
+		}
+		var t0 time.Time
+		if o.Timing {
+			t0 = time.Now()
+		}
+		var result any
+		done := slow.watch(self, u.Pkg)
+		if alias {
+			result = aliased
+		} else if o.Labels {
+			pprof.Do(context.Background(), pprof.Labels("analyzer", a.Name), func(context.Context) {
+				result, err = runAnalyzer(self, pass)
+			})
+		} else {
+			result, err = runAnalyzer(self, pass)
+		}
+		done()
+		if o.Timing {
+			d = time.Since(t0)
+		}
+		n.share(a)
+		n.mu.Lock()
+		if err != nil {
+			n.failed[a] = true
+		} else if n.consumers[a] > 0 {
+			n.results[a] = result
+		}
+		n.mu.Unlock()
+		if err != nil {
+			if n.root {
+				err = fmt.Errorf("%s: %s: %w", u.Pkg.ID, a.Name, err)
+			} else {
+				err = nil
+			}
+		}
+	}
+	n.mu.Lock()
+	used := a.Requires
+	if orig != nil {
+		used = append(slices.Clone(used), orig)
+	}
+	for _, r := range used {
+		if r != orig {
+			r = n.requirement(a, r)
+		}
+		// The last consumer of a result releases it: IR in particular is
+		// large and nothing outside the package reads it.
+		if n.consumers[r]--; n.consumers[r] == 0 {
+			delete(n.results, r)
+		}
+	}
+	n.mu.Unlock()
+	return diags, d, err
+}
+
+// done records an analyzer task as finished, and reports whether it was
+// the last. It drops a dependency's syntax and type information then;
+// importers need only its types.Package and facts.
+func (n *node) done(diags []Diagnostic) bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.diags = append(n.diags, diags...)
+	if n.remaining--; n.remaining > 0 {
+		return false
+	}
+	if !n.root {
+		n.unit.Files, n.unit.Info = nil, nil
+	}
+	return true
+}
+
+func runAnalyzer(a *analysis.Analyzer, pass *analysis.Pass) (result any, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			buf := make([]byte, 8<<10)
+			buf = buf[:runtime.Stack(buf, false)]
+			err = fmt.Errorf("panic: %v\n%s", r, buf)
+		}
+	}()
+	return a.Run(pass)
+}
+
+func newPass(o Options, n *node, a *analysis.Analyzer, byTypes *sync.Map, resultOf map[*analysis.Analyzer]any, report func(analysis.Diagnostic)) *analysis.Pass {
+	u := n.unit
+	var module *analysis.Module
+	if m := u.Pkg.Module; m != nil {
+		module = &analysis.Module{Path: m.Path, Version: m.Version, GoVersion: m.GoVersion}
+	}
+	owner := func(pkg *types.Package) *node {
+		if pkg == u.Types {
+			return n
+		}
+		if v, ok := byTypes.Load(pkg); ok {
+			return v.(*node)
+		}
+		return nil
+	}
+	pass := &analysis.Pass{
+		Analyzer:     a,
+		Fset:         o.Fset,
+		Files:        u.Files,
+		OtherFiles:   u.Pkg.OtherFiles,
+		IgnoredFiles: u.Pkg.Ignored,
+		Pkg:          u.Types,
+		TypesInfo:    u.Info,
+		TypesSizes:   o.Sizes,
+		TypeErrors:   u.TypeErrors,
+		Module:       module,
+		ResultOf:     resultOf,
+		Report:       report,
+		ReadFile:     o.ReadFile,
+	}
+	pass.ImportObjectFact = func(obj types.Object, fact analysis.Fact) bool {
+		if obj == nil || obj.Pkg() == nil {
+			return false
+		}
+		on := owner(obj.Pkg())
+		if on == nil {
+			return false
+		}
+		f, ok := on.readFacts(n, a).obj[objKey{obj, reflect.TypeOf(fact)}]
+		if ok {
+			reflect.ValueOf(fact).Elem().Set(reflect.ValueOf(f).Elem())
+		}
+		return ok
+	}
+	pass.ExportObjectFact = func(obj types.Object, fact analysis.Fact) {
+		if obj.Pkg() != u.Types {
+			panic(fmt.Sprintf("%s: exporting a fact for %s, which belongs to another package", a.Name, obj))
+		}
+		n.facts[a].own.obj[objKey{obj, reflect.TypeOf(fact)}] = fact
+	}
+	pass.ImportPackageFact = func(pkg *types.Package, fact analysis.Fact) bool {
+		on := owner(pkg)
+		if on == nil {
+			return false
+		}
+		f, ok := on.readFacts(n, a).pkg[reflect.TypeOf(fact)]
+		if ok {
+			reflect.ValueOf(fact).Elem().Set(reflect.ValueOf(f).Elem())
+		}
+		return ok
+	}
+	pass.ExportPackageFact = func(fact analysis.Fact) {
+		n.facts[a].own.pkg[reflect.TypeOf(fact)] = fact
+	}
+	pass.AllObjectFacts = func() []analysis.ObjectFact {
+		var out []analysis.ObjectFact
+		for _, on := range n.visible(owner) {
+			for k, f := range on.readFacts(n, a).obj {
+				out = append(out, analysis.ObjectFact{Object: k.obj, Fact: f})
+			}
+		}
+		return out
+	}
+	pass.AllPackageFacts = func() []analysis.PackageFact {
+		var out []analysis.PackageFact
+		for _, on := range n.visible(owner) {
+			for _, f := range on.readFacts(n, a).pkg {
+				out = append(out, analysis.PackageFact{Package: on.unit.Types, Fact: f})
+			}
+		}
+		return out
+	}
+	return pass
+}
+
+// readFacts returns the facts about n that a run of a on reader reads.
+func (n *node) readFacts(reader *node, a *analysis.Analyzer) factSet {
+	e := n.facts[a]
+	switch {
+	case e == nil:
+		return factSet{}
+	case n == reader:
+		return e.own
+	}
+	return *e.shared
+}
+
+// prereqs returns the runs of a that a run on p waits for. A pass
+// reads the facts of every package it can see, through imports that run
+// no analyzers too (a module dependency that imports a root), so these are
+// the nearest runs of a on every import path, not only on direct imports.
+type factRuns struct {
+	nodes map[*load.Package]*node
+	// below holds, for a package that does not run an analyzer, the
+	// nearest runs of it among the package's imports; most dependencies
+	// run no fact analyzers, and walking them again for every root and
+	// analyzer took tens of milliseconds.
+	below map[factKey][]*task
+}
+
+type factKey struct {
+	p *load.Package
+	a *analysis.Analyzer
+}
+
+func newFactRuns(nodes map[*load.Package]*node) *factRuns {
+	return &factRuns{nodes: nodes, below: map[factKey][]*task{}}
+}
+
+func (r *factRuns) prereqs(p *load.Package, a *analysis.Analyzer) []*task {
+	var out []*task
+	seen := map[*task]bool{}
+	add := func(ts ...*task) {
+		for _, t := range ts {
+			if !seen[t] {
+				seen[t] = true
+				out = append(out, t)
+			}
+		}
+	}
+	for _, dep := range p.Imports {
+		dn := r.nodes[dep]
+		if dn == nil {
+			continue
+		}
+		if t := dn.actions[a]; t != nil {
+			add(t)
+			continue
+		}
+		k := factKey{dep, a}
+		below, ok := r.below[k]
+		if !ok {
+			below = r.prereqs(dep, a)
+			r.below[k] = below
+		}
+		add(below...)
+	}
+	return out
+}
+
+// visible lists the package itself and every package it imports,
+// transitively, that ran analyzers.
+func (n *node) visible(owner func(*types.Package) *node) []*node {
+	out := []*node{n}
+	seen := map[*types.Package]bool{n.unit.Types: true}
+	var walk func(p *types.Package)
+	walk = func(p *types.Package) {
+		for _, imp := range p.Imports() {
+			if seen[imp] {
+				continue
+			}
+			seen[imp] = true
+			if on := owner(imp); on != nil {
+				out = append(out, on)
+			}
+			walk(imp)
+		}
+	}
+	walk(n.unit.Types)
+	return out
+}
+
+// readSources reads files once for a test before parsing, and returns
+// their contents with a ReadFile that serves them to the parser; a file
+// that fails to read is left to the parser to report.
+func readSources(names []string, readFile func(string) ([]byte, error)) ([][]byte, func(string) ([]byte, error)) {
+	srcs := make([][]byte, 0, len(names))
+	byName := make(map[string][]byte, len(names))
+	for _, name := range names {
+		if b, err := readFile(name); err == nil {
+			srcs = append(srcs, b)
+			byName[name] = b
+		}
+	}
+	return srcs, func(name string) ([]byte, error) {
+		if b, ok := byName[name]; ok {
+			return b, nil
+		}
+		return readFile(name)
+	}
+}

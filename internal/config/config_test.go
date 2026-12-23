@@ -1,0 +1,218 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func presets(name string) (map[string]Rule, error) {
+	if name == "golyze:recommended" {
+		return map[string]Rule{"a/x": {Level: Error}, "a/y": {Level: Error}}, nil
+	}
+	return nil, os.ErrNotExist
+}
+
+func write(t *testing.T, dir, name, body string) string {
+	t.Helper()
+	p := filepath.Join(dir, name)
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestLoadComposition(t *testing.T) {
+	dir := t.TempDir()
+	write(t, dir, "base.yaml", "extends: [golyze:recommended]\nrules:\n  a/y: warn\nignores: [\"gen/**\"]\n")
+	p := write(t, dir, "sub/golyze.yaml", `extends: [../base.yaml]
+rules:
+  a/x: off
+  a/z:
+    level: shadow
+    options: {max: 3}
+overrides:
+  - files: ["**/*_test.go", "!skip_test.go"]
+    rules:
+      a/x: error
+`)
+	c, err := Load(p, presets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := c.Rules["a/y"].Level; got != Warn {
+		t.Errorf("a/y = %v, want warn from the extended file", got)
+	}
+	if got := c.Rules["a/z"].Options["max"]; got != 3 {
+		t.Errorf("a/z options = %v", got)
+	}
+	sub := filepath.Join(dir, "sub")
+	if got := c.LevelFor("a/x", filepath.Join(sub, "pkg/x_test.go")); got != Error {
+		t.Errorf("override: a/x in a test file = %v, want error", got)
+	}
+	if got := c.LevelFor("a/x", filepath.Join(sub, "skip_test.go")); got != Off {
+		t.Errorf("negated glob: a/x = %v, want off", got)
+	}
+	if got := c.LevelFor("a/x", filepath.Join(sub, "x.go")); got != Off {
+		t.Errorf("a/x in a plain file = %v, want off", got)
+	}
+	// Ignores resolve against the file that sets them, here base.yaml.
+	if c.Ignored(filepath.Join(sub, "gen/x.go")) || !c.Ignored(filepath.Join(dir, "gen/x.go")) {
+		t.Errorf("gen/x.go should be ignored next to base.yaml only")
+	}
+	if got := strings.Join(c.Enabled(), ","); got != "a/x,a/y,a/z" {
+		t.Errorf("Enabled = %s", got)
+	}
+}
+
+func TestLoadErrors(t *testing.T) {
+	dir := t.TempDir()
+	for name, body := range map[string]string{
+		"level":   "rules:\n  a/x: loud\n",
+		"key":     "rulez: {}\n",
+		"extends": "extends: [github.com/acme/cfg@v1]\n",
+		"files":   "overrides:\n  - rules: {a/x: off}\n",
+	} {
+		p := write(t, dir, name+".yaml", body)
+		if _, err := Load(p, presets); err == nil {
+			t.Errorf("%s: want an error", name)
+		}
+	}
+}
+
+func TestOffIsAString(t *testing.T) {
+	dir := t.TempDir()
+	p := write(t, dir, "golyze.yaml", "rules:\n  a/x: off\n")
+	c, err := Load(p, presets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r, ok := c.Rules["a/x"]; !ok || r.Level != Off {
+		t.Errorf("unquoted off: %+v %v", r, ok)
+	}
+}
+
+func TestGlob(t *testing.T) {
+	for _, tc := range []struct {
+		glob, path string
+		want       bool
+	}{
+		{"**/*_test.go", "a_test.go", true},
+		{"**/*_test.go", "x/y/a_test.go", true},
+		{"internal/gen/**", "internal/gen/a/b.go", true},
+		{"internal/gen/**", "internal/genx/b.go", false},
+		{"*.go", "x/a.go", false},
+		{"x/?.go", "x/a.go", true},
+	} {
+		gs, err := CompileGlobs([]string{tc.glob})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := MatchAny(gs, tc.path); got != tc.want {
+			t.Errorf("%s ~ %s = %v, want %v", tc.glob, tc.path, got, tc.want)
+		}
+	}
+}
+
+func TestIgnoresTests(t *testing.T) {
+	for _, tc := range []struct {
+		ignores []string
+		want    bool
+	}{
+		{nil, false},
+		{[]string{"**/*_test.go"}, true},
+		{[]string{"**/*test**"}, false},
+		{[]string{"*_test.go"}, false},
+		{[]string{"x_test.go"}, false},
+		{[]string{"**/*_test.go", "!e2e/**"}, false},
+		{[]string{"**", "!pkg/**"}, false},
+		{[]string{"**", "!pkg/**", "**/*_test.go"}, true},
+	} {
+		globs, err := CompileGlobs(tc.ignores)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := (&Config{Ignores: globs}).IgnoresTests(); got != tc.want {
+			t.Errorf("%q: %v, want %v", tc.ignores, got, tc.want)
+		}
+	}
+}
+
+// A rule ID can be written as an alias of an earlier key.
+func TestAliasKeyLine(t *testing.T) {
+	p := write(t, t.TempDir(), "golyze.yaml", "rules: {&e a/x: error}\noverrides:\n  - files: [a.go]\n    rules:\n      *e : off\n")
+	c, err := Load(p, presets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r, _ := c.RuleFor("a/x", filepath.Join(c.Dir, "a.go")); r.Line != 5 || r.Level != Off {
+		t.Errorf("%+v", r)
+	}
+}
+
+func TestLines(t *testing.T) {
+	p := write(t, t.TempDir(), "golyze.yaml", `rules:
+  a/x: &e error
+  a/y:
+    level: warn
+    options: {max: 3}
+  a/z: *e
+  <<: {a/merged: warn}
+overrides:
+  - files: ["a.go"]
+    rules: {a/x: off}
+ignores:
+  - gen/**
+  - "!gen/keep.go"
+`)
+	c, err := Load(p, presets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for id, line := range map[string]int{"a/x": 2, "a/y": 3, "a/z": 6, "a/merged": 7} {
+		if got := c.Rules[id].Line; got != line {
+			t.Errorf("%s: line %d, want %d", id, got, line)
+		}
+	}
+	if r, o := c.RuleFor("a/x", filepath.Join(c.Dir, "a.go")); o == nil || r.Line != 10 || r.Level != Off {
+		t.Errorf("override: %+v, %v", r, o)
+	}
+	if g, ok := c.IgnoredBy(filepath.Join(c.Dir, "gen", "a.go")); !ok || g.Line != 12 {
+		t.Errorf("ignores: %+v, %v", g, ok)
+	}
+	if _, ok := c.IgnoredBy(filepath.Join(c.Dir, "gen", "keep.go")); ok {
+		t.Error("gen/keep.go is ignored")
+	}
+}
+
+// Decoding drops null items and decodes !!binary keys; the lines follow.
+func TestLinesOfNullAndBinary(t *testing.T) {
+	p := write(t, t.TempDir(), "golyze.yaml", `rules:
+  !!binary YS94: error
+overrides:
+  - ~
+  - files: [a.go]
+    rules:
+      a/y: off
+ignores:
+  - ~
+  - gen/**
+`)
+	cfg, err := Load(p, presets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.Rules["a/x"].Line; got != 2 {
+		t.Errorf("a/x: line %d, want 2", got)
+	}
+	if r, _ := cfg.RuleFor("a/y", filepath.Join(cfg.Dir, "a.go")); r.Line != 7 {
+		t.Errorf("a/y: %+v", r)
+	}
+	if g, ok := cfg.IgnoredBy(filepath.Join(cfg.Dir, "gen", "a.go")); !ok || g.Line != 10 {
+		t.Errorf("ignores: %+v", g)
+	}
+}

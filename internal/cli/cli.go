@@ -1,0 +1,158 @@
+// Package cli implements golyze's command line.
+package cli
+
+import (
+	"flag"
+	"fmt"
+	"io"
+	"slices"
+	"strings"
+)
+
+// command is one golyze command, declared in a file of its own.
+type command struct {
+	// name is the words that select the command, such as "rule try".
+	name  string
+	usage string
+	// hidden leaves the command out of the usage message.
+	hidden bool
+	// minArgs and maxArgs bound the arguments that are not flags.
+	minArgs, maxArgs int
+	// setup declares the command's flags on fs and returns what runs once
+	// they are parsed.
+	setup func(fs *flag.FlagSet) runFunc
+}
+
+// runFunc runs a command and returns the exit code.
+type runFunc func(inv invocation) int
+
+// invocation is what one run of a command was given.
+type invocation struct {
+	// args are the arguments that are not flags.
+	args []string
+	// line is everything after the command's name, flags included, for
+	// handing the command on to another golyze.
+	line           []string
+	stdout, stderr io.Writer
+}
+
+const anyArgs = int(^uint(0) >> 1)
+
+// commands lists every command, in the order the usage message names them.
+var commands = []command{
+	runCommand,
+	rulesCommand,
+	explainCommand,
+	configShowCommand,
+	configSchemaCommand,
+	ruleTestCommand,
+	ruleTryCommand,
+	ruleASTCommand,
+	approveCommand,
+	baselineRecordCommand,
+	baselineMoveCommand,
+	baselineCompactCommand,
+	migrateCommand,
+	versionCommand,
+	findingsCommand,
+	stdFactsCommand,
+	typeDiffCommand,
+}
+
+// Main runs golyze and returns the exit code.
+func Main(args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 {
+		var names []string
+		for _, c := range commands {
+			first, _, _ := strings.Cut(c.name, " ")
+			if !c.hidden && !slices.Contains(names, first) {
+				names = append(names, first)
+			}
+		}
+		fmt.Fprintf(stderr, "usage: golyze <command>\n\ncommands: %s\n", strings.Join(names, ", "))
+		return 2
+	}
+	if args[0] == "--version" {
+		args = append([]string{"version"}, args[1:]...)
+	}
+	for _, c := range commands {
+		words := strings.Fields(c.name)
+		if len(args) >= len(words) && slices.Equal(args[:len(words)], words) {
+			return c.execute(args[len(words):], stdout, stderr)
+		}
+	}
+	return unknown(args, stderr)
+}
+
+func (c command) execute(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet(c.name, flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.Usage = func() {
+		fmt.Fprintln(stderr, "usage:", c.usage)
+		fs.PrintDefaults()
+	}
+	run := c.setup(fs)
+	targets, err := parse(fs, args)
+	if err != nil {
+		return 2
+	}
+	if len(targets) < c.minArgs || len(targets) > c.maxArgs {
+		fs.Usage()
+		return 2
+	}
+	return run(invocation{args: targets, line: args, stdout: stdout, stderr: stderr})
+}
+
+// parse parses the flags wherever they are among args and returns the other
+// arguments, which FlagSet.Parse alone stops at. After "--" everything is an
+// argument, and so are "-" and "-:6".
+func parse(fs *flag.FlagSet, args []string) ([]string, error) {
+	var flags, rest []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			rest = append(rest, args[i+1:]...)
+			break
+		}
+		// "-:6" is a line of stdin; no flag name starts with a colon.
+		if len(a) < 2 || a[0] != '-' || a[1] == ':' {
+			rest = append(rest, a)
+			continue
+		}
+		flags = append(flags, a)
+		name := strings.TrimPrefix(strings.TrimPrefix(a, "-"), "-")
+		if f := fs.Lookup(name); f != nil && !isBool(f) && i+1 < len(args) {
+			i++
+			flags = append(flags, args[i])
+		}
+	}
+	return rest, fs.Parse(flags)
+}
+
+// isBool reports whether f takes no value from the next argument, as the flag
+// package decides it.
+func isBool(f *flag.Flag) bool {
+	b, ok := f.Value.(interface{ IsBoolFlag() bool })
+	return ok && b.IsBoolFlag()
+}
+
+// unknown says what to do about arguments that name no command.
+func unknown(args []string, stderr io.Writer) int {
+	var usages []string
+	for _, c := range commands {
+		if strings.HasPrefix(c.name, args[0]+" ") {
+			usages = append(usages, c.usage)
+		}
+	}
+	switch {
+	case len(usages) > 0 && len(args) > 1 && !strings.HasPrefix(args[1], "-"):
+		fmt.Fprintf(stderr, "golyze: unknown %s command %q\n", args[0], args[1])
+	case len(usages) > 0:
+		fmt.Fprintln(stderr, "usage:", strings.Join(usages, " | "))
+	case args[0] == "check" || args[0] == "lint":
+		fmt.Fprintf(stderr, "golyze: there is no %q command; use `golyze run` to lint\n", args[0])
+	default:
+		fmt.Fprintf(stderr, "golyze: unknown command %q; use `golyze run` to lint\n", args[0])
+	}
+	return 2
+}
