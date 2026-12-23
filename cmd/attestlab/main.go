@@ -16,3 +16,4 @@ func main() {
 // feat!: rename the output
 // ci: refuse tags off the default branch
 // race
+// ci: add canary builds
