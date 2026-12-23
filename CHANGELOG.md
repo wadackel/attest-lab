@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.3.1
+
+### Bug Fixes
+
+- raceC (#17)
+
 ## v0.3.0
 
 ### Features
