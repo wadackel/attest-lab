@@ -11,3 +11,4 @@ func main() {
 	fmt.Println("attestlab", info.Main.Version)
 }
 // feat: say the version
+// fix: print a newline
