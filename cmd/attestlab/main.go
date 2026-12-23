@@ -19,3 +19,4 @@ func main() {
 // ci: add canary builds
 // fix: after a canary
 // ci: add canary builds from main
+// ci: keep the newest canaries
