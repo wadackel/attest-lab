@@ -17,3 +17,4 @@ func main() {
 // ci: refuse tags off the default branch
 // race
 // ci: add canary builds
+// fix: after a canary
