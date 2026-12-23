@@ -17,11 +17,11 @@ jobs:
       pull-requests: write
     outputs:
       tag: ${{ steps.rp.outputs.tag_name }}
-      pr: ${{ steps.rp.outputs.pr }}
     steps:
       - uses: googleapis/release-please-action@v5.0.4
         id: rp
   start:
+    if: needs.release-pr.outputs.tag
     needs: release-pr
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -31,10 +31,6 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
       TAG: ${{ needs.release-pr.outputs.tag }}
-      PR: ${{ needs.release-pr.outputs.pr }}
     steps:
       # Events made with GITHUB_TOKEN start no workflow, except a dispatch.
-      - if: env.TAG != ''
-        run: gh workflow run publish.yaml --ref "$TAG"
-      - if: env.PR != ''
-        run: gh workflow run ci.yaml --ref "$(jq -r .headBranchName <<< "$PR")"
+      - run: gh workflow run publish.yaml --ref "$TAG"
