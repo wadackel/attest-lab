@@ -127,7 +127,9 @@ func (r *repo) merge(title string) string {
 	r.t.Helper()
 	r.git("checkout", "--quiet", "origin/"+branch, "--", changelog)
 	r.git("add", changelog)
-	os.Remove(filepath.Join(r.state, "pr"))
+	if err := os.Remove(filepath.Join(r.state, "pr")); err != nil {
+		r.t.Fatal(err)
+	}
 	return r.commit(title)
 }
 
@@ -136,11 +138,26 @@ func (r *repo) merge(title string) string {
 func (r *repo) run() (string, error) {
 	r.t.Helper()
 	r.git("checkout", "--quiet", "main")
-	os.WriteFile(r.output, nil, 0o644)
+	r.write(r.output, "")
 	err := run()
 	r.git("checkout", "--quiet", "--force", "main")
 	out, _ := os.ReadFile(r.output)
 	return strings.TrimSpace(strings.TrimPrefix(string(out), "tag=")), err
+}
+
+// propose is a run that has nothing to release yet.
+func (r *repo) propose() {
+	r.t.Helper()
+	if tag, err := r.run(); err != nil || tag != "" {
+		r.t.Fatalf("tag %q, error %v", tag, err)
+	}
+}
+
+func (r *repo) write(name, text string) {
+	r.t.Helper()
+	if err := os.WriteFile(name, []byte(text), 0o644); err != nil {
+		r.t.Fatal(err)
+	}
 }
 
 func (r *repo) want(tag, title string) {
@@ -156,7 +173,7 @@ func (r *repo) want(tag, title string) {
 }
 
 func (r *repo) published(tag string) {
-	os.WriteFile(filepath.Join(r.state, tag), []byte("false\n"), 0o644)
+	r.write(filepath.Join(r.state, tag), "false\n")
 }
 
 func (r *repo) tagged(tag, commit string) {
@@ -183,7 +200,7 @@ func TestRelease(t *testing.T) {
 func TestSkippedRun(t *testing.T) {
 	r := newRepo(t)
 	r.commit("feat: one")
-	r.run()
+	r.propose()
 	merged := r.merge("any title at all")
 	r.commit("fix: two")
 	r.commit("docs: three")
@@ -195,7 +212,7 @@ func TestInterruptedRun(t *testing.T) {
 	for _, step := range []string{"release create", "pr list"} {
 		r := newRepo(t)
 		r.commit("feat: one")
-		r.run()
+		r.propose()
 		merged := r.merge("chore(release): v0.1.0")
 		r.commit("fix: two")
 		t.Setenv("FAIL", step)
@@ -212,9 +229,9 @@ func TestEditedVersion(t *testing.T) {
 	for edited, ok := range map[string]bool{"v1.0.0": true, "v0.0.1": true, "v9.9.9": false, "v0.3.0": false} {
 		r := newRepo(t)
 		r.commit("feat: one")
-		r.run()
+		r.propose()
 		text := r.git("show", "origin/"+branch+":"+changelog)
-		os.WriteFile(changelog, []byte(strings.Replace(text, "v0.1.0", edited, 1)+"\n"), 0o644)
+		r.write(changelog, strings.Replace(text, "v0.1.0", edited, 1)+"\n")
 		r.git("add", changelog)
 		r.commit("chore: release")
 		tag, err := r.run()
@@ -244,11 +261,18 @@ func TestHostileMessages(t *testing.T) {
 func TestCurrentPullRequest(t *testing.T) {
 	r := newRepo(t)
 	r.commit("feat: one")
-	r.run()
+	r.propose()
 	before := r.git("ls-remote", "origin", branch)
 	r.commit("ci: two")
-	r.run()
+	r.propose()
 	if after := r.git("ls-remote", "origin", branch); after != before {
 		t.Error("pushed the release branch again without a change")
+	}
+}
+
+func TestSection(t *testing.T) {
+	text := title + "## v0.2.0\n\n- b\n\n## [0.1.0](https://example.invalid) (2026-01-02)\n\n- a ## v0.2.0\n"
+	if got := section(text, version{0, 2, 0}); got != "- b" {
+		t.Errorf("got %q", got)
 	}
 }
