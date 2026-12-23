@@ -1,0 +1,37 @@
+# A signed build of the default branch as a prerelease of its own. The tag is no
+# version, so Go, Homebrew and the release pull request do not see it.
+name: Canary
+on:
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: canary
+jobs:
+  build:
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    uses: $/.github/workflows/build.yaml
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: dist
+          path: dist
+      - run: |
+          tag=canary-$(date -u +%Y%m%d)-${GITHUB_SHA::7}-$GITHUB_RUN_NUMBER
+          gh release create "$tag" dist/* --prerelease --latest=false --target "$GITHUB_SHA" --title "$tag" --notes "Build of $GITHUB_SHA."
+      - name: Keep the newest two
+        run: |
+          gh release list --limit 100 --json tagName,isPrerelease,createdAt \
+            -q '[.[] | select(.isPrerelease and (.tagName | startswith("canary-")))] | sort_by(.createdAt) | reverse | .[2:][].tagName' |
+            while read -r tag; do gh release delete "$tag" --cleanup-tag --yes; done

@@ -18,3 +18,4 @@ func main() {
 // race
 // ci: add canary builds
 // fix: after a canary
+// ci: add canary builds from main
