@@ -51,7 +51,7 @@ func main() {
 }
 
 func run() error {
-	last, err := lastTag()
+	last, err := lastTag("HEAD")
 	if err != nil {
 		return err
 	}
@@ -69,7 +69,7 @@ func run() error {
 			fmt.Printf("%s waits for a commit that passes CI\n", merged)
 			waiting = true
 		} else {
-			if err := release(last, merged, commit); err != nil {
+			if err := tag(last, merged, commit); err != nil {
 				return err
 			}
 			last = merged
@@ -91,48 +91,56 @@ func run() error {
 	return propose(last, changes)
 }
 
-// release drafts the release of the version that was merged, and tags commit
-// with it. The draft comes first, so that a version with a tag always has one.
-func release(last, merged version, commit string) error {
+// tag tags commit with the version that was merged.
+func tag(last, merged version, commit string) error {
 	if !slices.Contains(last.successors(), merged) {
 		return fmt.Errorf("%s has %s after %s; expected one of %v", versionFile, merged, last, last.successors())
 	}
-	tag := merged.String()
-	if _, err := output("gh", "release", "view", tag); err != nil {
-		if !strings.Contains(err.Error(), "release not found") {
-			return err
-		}
-		changes, err := changesBetween(last, commit)
-		if err != nil {
-			return err
-		}
-		args := []string{"release", "create", tag, "--draft", "--target", commit, "--title", tag, "--generate-notes"}
-		if last != (version{}) {
-			args = append(args, "--notes-start-tag", last.String())
-		}
-		if notes := breakingNotes(changes); notes != "" {
-			args = append(args, "--notes", notes)
-		}
-		if _, err := output("gh", args...); err != nil {
-			return err
-		}
-	}
-	if _, err := output("git", "push", "origin", commit+":refs/tags/"+tag); err != nil {
+	if _, err := output("git", "push", "origin", commit+":refs/tags/"+merged.String()); err != nil {
 		return err
 	}
-	if _, err := output("git", "tag", "--force", tag, commit); err != nil {
+	if _, err := output("git", "tag", "--force", merged.String(), commit); err != nil {
 		return err
 	}
-	fmt.Println("tagged", tag, "at", commit)
+	fmt.Println("tagged", merged, "at", commit)
 	return nil
 }
 
-// publish hands v to the workflow that publishes, when its release is still a
-// draft.
-func publish(v version) error {
-	draft, err := output("gh", "release", "view", v.String(), "--json", "isDraft", "--jq", ".isDraft")
-	if err != nil || draft != "true" {
+// draft drafts the release of v, which is tagged. Before the tag, GitHub
+// refuses a release at a commit whose workflows differ from those on main.
+func draft(v version) error {
+	previous, err := lastTag(v.String() + "^")
+	if err != nil {
 		return err
+	}
+	changes, err := changesBetween(previous, v.String())
+	if err != nil {
+		return err
+	}
+	args := []string{"release", "create", v.String(), "--draft", "--verify-tag", "--title", v.String(), "--generate-notes"}
+	if previous != (version{}) {
+		args = append(args, "--notes-start-tag", previous.String())
+	}
+	if notes := breakingNotes(changes); notes != "" {
+		args = append(args, "--notes", notes)
+	}
+	_, err = output("gh", args...)
+	return err
+}
+
+// publish hands v to the workflow that publishes, unless its release is
+// published already.
+func publish(v version) error {
+	isDraft, err := output("gh", "release", "view", v.String(), "--json", "isDraft", "--jq", ".isDraft")
+	switch {
+	case err != nil && !strings.Contains(err.Error(), "release not found"):
+		return err
+	case err != nil:
+		if err := draft(v); err != nil {
+			return err
+		}
+	case isDraft != "true":
+		return nil
 	}
 	f, err := os.OpenFile(os.Getenv("GITHUB_OUTPUT"), os.O_APPEND|os.O_WRONLY, 0)
 	if err != nil {
@@ -308,9 +316,9 @@ func list(changes []change, keep func(change) bool) string {
 	return lines.String()
 }
 
-// lastTag is the highest version tag in the history of HEAD, or v0.0.0.
-func lastTag() (version, error) {
-	out, err := output("git", "tag", "--merged", "HEAD", "--list", "v*")
+// lastTag is the highest version tag in the history of a commit, or v0.0.0.
+func lastTag(commit string) (version, error) {
+	out, err := output("git", "tag", "--merged", commit, "--list", "v*")
 	var last version
 	for line := range strings.Lines(out) {
 		if v, ok := parseVersion(strings.TrimPrefix(strings.TrimSpace(line), "v")); ok && last.less(v) {
