@@ -25,6 +25,7 @@ import (
 const (
 	branch      = "release/next"
 	versionFile = "VERSION"
+	workflowDir = ".github/workflows"
 )
 
 // shipped are the files that reach users. A commit that changes none of them
@@ -61,7 +62,7 @@ func run() error {
 	}
 	waiting := false
 	if last.less(merged) {
-		commit, err := firstPassed(merged)
+		commit, err := taggable(merged)
 		if err != nil {
 			return err
 		}
@@ -106,8 +107,8 @@ func tag(last, merged version, commit string) error {
 	return nil
 }
 
-// draft drafts the release of v, which is tagged. Before the tag, GitHub
-// refuses a release at a commit whose workflows differ from those on main.
+// draft drafts the release of v. It follows the tag, so that the notes cover
+// what the tag holds even when a run stops between the two.
 func draft(v version) error {
 	previous, err := lastTag(v.String() + "^")
 	if err != nil {
@@ -368,9 +369,11 @@ func changesBetween(last version, commit string) ([]change, error) {
 	return changes, nil
 }
 
-// firstPassed is the oldest commit with v in VERSION whose CI passed on main,
-// or empty when there is none yet.
-func firstPassed(v version) (string, error) {
+// taggable is the oldest commit with v in VERSION whose CI passed on main, or
+// empty when there is none yet. GitHub refuses a tag from a workflow's token on
+// a commit whose workflows differ from those on main, so such a commit is
+// passed over for a later one.
+func taggable(v version) (string, error) {
 	out, err := output("git", "log", "--first-parent", "--format=%H", "--", versionFile)
 	if err != nil {
 		return "", err
@@ -389,7 +392,14 @@ func firstPassed(v version) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	workflows, err := output("git", "rev-parse", "HEAD:"+workflowDir)
+	if err != nil {
+		return "", err
+	}
 	for _, commit := range append([]string{first}, strings.Fields(later)...) {
+		if got, err := output("git", "rev-parse", commit+":"+workflowDir); err != nil || got != workflows {
+			continue
+		}
 		// A pull request can run CI on the same commit, so only pushes to main count.
 		passed, err := output("gh", "api", "--method", "GET", "repos/{owner}/{repo}/actions/workflows/ci.yaml/runs",
 			"--raw-field", "head_sha="+commit, "--raw-field", "event=push", "--raw-field", "branch=main",
