@@ -1,0 +1,12 @@
+// Command attestlab prints its version.
+package main
+
+import (
+	"fmt"
+	"runtime/debug"
+)
+
+func main() {
+	info, _ := debug.ReadBuildInfo()
+	fmt.Println("attestlab", info.Main.Version)
+}

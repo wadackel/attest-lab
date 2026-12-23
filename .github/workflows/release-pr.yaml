@@ -1,0 +1,40 @@
+# Decides the version and keeps the release pull request. Merging it makes the
+# tag and a draft release, which publish.yaml turns into the release.
+name: Release PR
+on:
+  push:
+    branches: [main]
+permissions: {}
+concurrency:
+  group: release-pr
+jobs:
+  release-pr:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+    outputs:
+      tag: ${{ steps.rp.outputs.tag_name }}
+      pr: ${{ steps.rp.outputs.pr }}
+    steps:
+      - uses: googleapis/release-please-action@v5.0.4
+        id: rp
+  start:
+    needs: release-pr
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ needs.release-pr.outputs.tag }}
+      PR: ${{ needs.release-pr.outputs.pr }}
+    steps:
+      # Events made with GITHUB_TOKEN start no workflow, except a dispatch.
+      - if: env.TAG != ''
+        run: gh workflow run publish.yaml --ref "$TAG"
+      - if: env.PR != ''
+        run: gh workflow run ci.yaml --ref "$(jq -r .headBranchName <<< "$PR")"
