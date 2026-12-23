@@ -1,0 +1,14 @@
+version: 2
+project_name: attestlab
+builds:
+  - main: ./cmd/attestlab
+    env: [CGO_ENABLED=0]
+    goos: [linux, darwin]
+    goarch: [amd64, arm64]
+    flags: [-trimpath]
+    ldflags: [-s -w]
+archives:
+  - name_template: "{{ .ProjectName }}_{{ .Os }}_{{ .Arch }}"
+    builds_info: { mtime: "{{ .CommitDate }}" }
+    files: [{ src: LICENSE, info: { mtime: "{{ .CommitDate }}" } }, { src: README.md, info: { mtime: "{{ .CommitDate }}" } }]
+checksum: { name_template: checksums.txt }

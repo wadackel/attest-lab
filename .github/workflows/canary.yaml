@@ -32,6 +32,6 @@ jobs:
           gh release create "$tag" dist/* --prerelease --latest=false --target "$GITHUB_SHA" --title "$tag" --notes "Build of $GITHUB_SHA."
       - name: Keep the newest two
         run: |
-          gh release list --limit 100 --json tagName,isPrerelease,createdAt \
-            -q '[.[] | select(.isPrerelease and (.tagName | startswith("canary-")))] | sort_by(.createdAt) | reverse | .[2:][].tagName' |
+          gh release list --limit 100 --json tagName,isPrerelease,publishedAt \
+            -q '[.[] | select(.isPrerelease and (.tagName | startswith("canary-")))] | sort_by(.publishedAt) | reverse | .[2:][].tagName' |
             while read -r tag; do gh release delete "$tag" --cleanup-tag --yes; done
