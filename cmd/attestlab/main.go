@@ -10,3 +10,4 @@ func main() {
 	info, _ := debug.ReadBuildInfo()
 	fmt.Println("attestlab", info.Main.Version)
 }
+// feat: say the version
