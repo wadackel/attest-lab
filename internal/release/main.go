@@ -10,6 +10,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -101,9 +102,8 @@ func publish(v version) error {
 	if err != nil {
 		return err
 	}
-	defer f.Close()
 	_, err = fmt.Fprintf(f, "tag=%s\n", v)
-	return err
+	return errors.Join(err, f.Close())
 }
 
 // propose puts the next version's notes on the release branch and opens its
@@ -265,17 +265,9 @@ func newest(text string) (version, bool) {
 
 // section is what the changelog says about v.
 func section(text string, v version) string {
-	at := heading.FindAllStringSubmatchIndex(text, -1)
-	for i, m := range at {
-		if text[m[2]:m[3]] == v.String() {
-			end := len(text)
-			if i+1 < len(at) {
-				end = at[i+1][0]
-			}
-			return strings.TrimSpace(text[m[1]:end])
-		}
-	}
-	return ""
+	_, text, _ = strings.Cut("\n"+text, "\n## "+v.String()+"\n")
+	text, _, _ = strings.Cut(text, "\n## ")
+	return strings.TrimSpace(text)
 }
 
 // lastTag is the highest version tag in the history of HEAD, or v0.0.0.

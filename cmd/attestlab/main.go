@@ -21,3 +21,4 @@ func main() {
 // ci: add canary builds from main
 // ci: keep the newest canaries
 // feat: release without npm packages of others
+// ci: use the final release command
