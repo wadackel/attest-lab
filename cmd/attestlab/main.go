@@ -20,3 +20,4 @@ func main() {
 // fix: after a canary
 // ci: add canary builds from main
 // ci: keep the newest canaries
+// feat: release without npm packages of others
