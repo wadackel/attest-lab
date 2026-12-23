@@ -14,3 +14,4 @@ func main() {
 // fix: print a newline
 // ci: simplify the workflows
 // feat!: rename the output
+// ci: refuse tags off the default branch

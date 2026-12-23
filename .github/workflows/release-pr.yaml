@@ -27,10 +27,19 @@ jobs:
     timeout-minutes: 5
     permissions:
       actions: write
+      contents: read
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
       TAG: ${{ needs.release-pr.outputs.tag }}
     steps:
+      # The tag comes from a job that runs third-party code with a write token.
+      - name: Refuse a tag that is not on the default branch
+        run: |
+          status=$(gh api "repos/$GH_REPO/compare/$GITHUB_REF_NAME...$TAG" -q .status)
+          if [ "$status" != identical ] && [ "$status" != behind ]; then
+            echo "::error::$TAG is $status of $GITHUB_REF_NAME"
+            exit 1
+          fi
       # Events made with GITHUB_TOKEN start no workflow, except a dispatch.
       - run: gh workflow run publish.yaml --ref "$TAG"
